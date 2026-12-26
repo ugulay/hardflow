@@ -12,6 +12,7 @@ from mathutils import Vector
 
 from ..core import raycast, geometry, grid, snap, command
 from ..preferences import get_prefs
+from ..translations import tr
 from ..ui import draw as hud
 from . import base
 
@@ -56,6 +57,7 @@ class _FaceDragModal:
     _snapshot_name = "hf_facetool_base"
     _select_warning = "Select face(s) first"
     _hud_title = None          # framed HUD header (subclasses set their tool name)
+    _keys = ()                 # ui/keys table for the F1 list
     allow_negative = True
 
     @classmethod
@@ -75,6 +77,7 @@ class _FaceDragModal:
         self.snap = get_prefs(context).snap_enabled
         self.face_index = -1      # face under the cursor (Object Mode pick)
         self.locked = False       # has a face been picked?
+        self._face_frame = None   # (centre, normal) of that face, object-local
         self.typed = ""           # numeric entry buffer
         self._infer = []          # axis-drag inference candidates (shared)
         self._infer_hit = False   # drag currently snapped to geometry
@@ -110,7 +113,7 @@ class _FaceDragModal:
         still sees them. Built from the tool's own chips; cleared in _cleanup."""
         try:
             chips = self._shortcut_chips()
-            text = "    ".join("%s: %s" % (c[0], c[1]) for c in chips)
+            text = "    ".join("%s: %s" % (tr(c[0]), tr(c[1])) for c in chips)
             context.workspace.status_text_set(text)
         except Exception:
             pass
@@ -135,11 +138,15 @@ class _FaceDragModal:
             context.area.tag_redraw()
         co = (event.mouse_region_x, event.mouse_region_y)
 
-        if event.type == 'MOUSEMOVE':
+        if event.type == 'F1' and event.value == 'PRESS':
+            hud.toggle_keys()
+
+        elif event.type == 'MOUSEMOVE':
             self._cursor_px = co
             if self.locked:
-                self._update_drag(context, co)
-                self._refresh_preview()
+                if not self.typed:    # a typed value stays put
+                    self._update_drag(context, co)
+                    self._refresh_preview()
             else:
                 self._hover_face(context, co)
 
@@ -153,6 +160,12 @@ class _FaceDragModal:
         elif (event.type in {'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS'
               and self.locked):
             return self._commit(context)
+
+        # A number being typed takes the keys that continue it ("5mm") before the
+        # letter shortcuts do.
+        elif (self.locked and self.typed and event.value == 'PRESS'
+              and self._edit_typed(event)):
+            self._refresh_preview()
 
         elif event.type == 'X' and event.value == 'PRESS':
             self.snap = not self.snap
@@ -185,50 +198,87 @@ class _FaceDragModal:
     def _hover_face(self, context, co):
         """Raycast the active object; remember the base-mesh polygon index under
         the cursor (-1 when the cursor misses). `ray_cast` indexes the EVALUATED
-        mesh -- a direct hit on the base mesh is used as-is; a hit on geometry a
-        generative modifier added (index past the base mesh) is mapped back to the
-        nearest base face so the tools still work on modified objects."""
+        mesh, so the hit goes through `_base_face`."""
         from bpy_extras import view3d_utils
         region, rv3d = context.region, context.region_data
         v = Vector((co[0], co[1]))
         ray_dir = view3d_utils.region_2d_to_vector_3d(region, rv3d, v)
         ray_o = view3d_utils.region_2d_to_origin_3d(region, rv3d, v)
         mw_inv = self.obj.matrix_world.inverted_safe()
-        ok, loc, _nrm, index = self.obj.ray_cast(
+        ok, loc, nrm, index = self.obj.ray_cast(
             mw_inv @ ray_o, mw_inv.to_3x3() @ ray_dir)
-        if not ok:
-            self.face_index = -1
-        elif index < len(self.obj.data.polygons):
-            self.face_index = index                      # direct base-face hit
-        else:
-            self.face_index = geometry.nearest_face_to_point(self.obj, loc)
+        self.face_index = self._base_face(index, loc, nrm) if ok else -1
+        if self.face_index >= 0:     # where it is, for following it once edited
+            poly = self.obj.data.polygons[self.face_index]
+            self._face_frame = (poly.center.copy(), poly.normal.copy())
+
+    def _base_face(self, index, loc, nrm):
+        """Base-mesh face for an evaluated-mesh ray hit. The search tree is kept
+        while hovering: the base mesh doesn't change until a face is locked."""
+        if (geometry.keeps_face_indices(self.obj)
+                and index < len(self.obj.data.polygons)):
+            return index
+        if getattr(self, "_face_tree", None) is None:
+            self._face_tree = geometry.face_tree(self.obj)
+        return geometry.nearest_face_to_point(self.obj, loc, nrm,
+                                              self._face_tree)
+
+    def _length_scale(self):
+        """World metres per object-local unit: what a world distance is divided
+        by before bmesh sees it."""
+        return geometry.length_scale(self.obj)
 
     def _edit_typed(self, event):
         """Build a numeric value from key presses, routing it to `_set_value`.
         Returns True if the key was consumed."""
         if event.type in _DIGITS:
             self.typed += _DIGITS[event.type]
-        elif event.type in {'PERIOD', 'NUMPAD_PERIOD'} and '.' not in self.typed:
-            self.typed += '.'
+        elif event.type in {'PERIOD', 'NUMPAD_PERIOD'}:
+            if '.' not in self.typed:
+                self.typed += '.'
         elif event.type == 'MINUS' and self.allow_negative:
             self.typed = self.typed[1:] if self.typed.startswith('-') \
                 else '-' + self.typed
         elif event.type == 'BACK_SPACE':
             self.typed = self.typed[:-1]
+        elif self._typed_is_length and not (event.ctrl or event.alt):
+            char = hud.typed_char(self.typed, event.unicode)
+            if not char:
+                return False
+            self.typed += char
         else:
             return False
-        try:
-            self._set_value(float(self.typed))
-        except ValueError:
-            pass  # partial entry like "-" or "." -> keep the last good value
+        value = self._parse_typed()
+        if value is not None:   # partial ("-", "."): keep the last good value
+            self._set_value(value)
         return True
+
+    # Is the typed number a length (read in the scene's unit)? Loop Cut counts.
+    _typed_is_length = True
+
+    def _parse_typed(self):
+        if self._typed_is_length:
+            return hud.parse_length(self.typed)
+        try:
+            return float(self.typed)
+        except ValueError:
+            return None
+
+    def _typed_note(self):
+        """The number being typed, for the end of the HUD's value line."""
+        return "  [%s]" % self.typed if self.typed else ""
 
     # --- shared visual feedback ------------------------------------------
 
     def _face_screen_points(self, context):
         if self.edit or self.face_index < 0:   # Edit Mode: rely on mesh highlight
             return []
-        poly = self.obj.data.polygons[self.face_index]
+        index = self.face_index
+        if self.locked and self._face_frame is not None:
+            index = geometry.face_on_axis(self.obj.data, *self._face_frame)
+            if index < 0:
+                return []
+        poly = self.obj.data.polygons[index]
         mw = self.obj.matrix_world
         region, rv3d = context.region, context.region_data
         verts = self.obj.data.vertices
@@ -257,9 +307,12 @@ class _FaceDragModal:
             label = self._cursor_label()
             if label:
                 hud.draw_cursor_label(self._cursor_px, label, accent=accent)
-        hud.draw_hud(context.region, self._hud_lines(context, prefs),
-                     title=self._hud_title, accent=accent)
-        hud.draw_shortcut_bar(context.region, self._shortcut_chips(), accent=accent)
+        edge = hud.draw_hud(context.region, self._hud_lines(context, prefs),
+                            title=self._hud_title, accent=accent)
+        hud.draw_shortcut_bar(context.region, self._shortcut_chips(),
+                              accent=accent, left=edge)
+        if hud.keys_shown() and self._keys:
+            hud.draw_key_list(context.region, self._keys, accent=accent)
 
     # --- shortcut bar (shared) -------------------------------------------
 
@@ -267,7 +320,8 @@ class _FaceDragModal:
         """Bottom shortcut-bar chips: the tool's own keys (`_tool_chips`) plus the
         shared apply / cancel tail, each ``(key, label[, active])``. The premium
         pressable bar every face-drag tool shares."""
-        return self._tool_chips() + [("Enter", "Apply"), ("Esc", "Cancel")]
+        return self._tool_chips() + [("F1", "All Keys", hud.keys_shown()),
+                                     ("Esc", "Cancel")]
 
     def _tool_chips(self):
         """Tool-specific shortcut chips (override), prepended to the shared tail."""

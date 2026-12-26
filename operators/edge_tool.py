@@ -12,7 +12,8 @@ from mathutils import Vector
 from .face_tool import _FaceDragModal
 from ..core import raycast, geometry, grid, bevel
 from ..preferences import get_prefs
-from ..ui import draw as hud
+from ..translations import tr
+from ..ui import draw as hud, keys
 
 
 class _EdgePickModal(_FaceDragModal):
@@ -38,10 +39,10 @@ class _EdgePickModal(_FaceDragModal):
         ray_dir = view3d_utils.region_2d_to_vector_3d(region, rv3d, v)
         ray_o = view3d_utils.region_2d_to_origin_3d(region, rv3d, v)
         mw_inv = self.obj.matrix_world.inverted_safe()
-        ok, loc, _nrm, index = self.obj.ray_cast(
+        ok, loc, nrm, index = self.obj.ray_cast(
             mw_inv @ ray_o, mw_inv.to_3x3() @ ray_dir)
-        if ok and index >= len(self.obj.data.polygons):
-            index = geometry.nearest_face_to_point(self.obj, loc)  # past base mesh
+        if ok:
+            index = self._base_face(index, loc, nrm)
         if not ok or index < 0:
             self.face_index = -1
             self._edge_key = self._edge_world = None
@@ -67,9 +68,12 @@ class _EdgePickModal(_FaceDragModal):
                        else tuple(prefs.line_color)[:3] + (1.0,))
                 hud.draw_shape([(a[0], a[1]), (b[0], b[1])], col, closed=False)
         accent = tuple(prefs.line_color)[:3] + (1.0,)
-        hud.draw_hud(context.region, self._hud_lines(context, prefs),
-                     title=getattr(self, "_hud_title", None), accent=accent)
-        hud.draw_shortcut_bar(context.region, self._shortcut_chips())
+        edge = hud.draw_hud(context.region, self._hud_lines(context, prefs),
+                            title=self._hud_title, accent=accent)
+        hud.draw_shortcut_bar(context.region, self._shortcut_chips(),
+                              accent=accent, left=edge)
+        if hud.keys_shown():
+            hud.draw_key_list(context.region, self._keys, accent=accent)
 
 
 class HARDFLOW_OT_edge_bevel(_EdgePickModal, Operator):
@@ -81,6 +85,7 @@ class HARDFLOW_OT_edge_bevel(_EdgePickModal, Operator):
     _snapshot_name = "hf_edgebevel_base"
     allow_negative = False
     _hud_title = "Edge Bevel"
+    _keys = keys.EDGE_BEVEL_KEYS
     _LAST_WIDTH = 0.0   # remembered across runs -> R repeats the last width
 
     def _init_tool(self, context, event):
@@ -134,12 +139,14 @@ class HARDFLOW_OT_edge_bevel(_EdgePickModal, Operator):
             # summary feeds the live HUD (supports added / flanks skipped by the
             # safety barrier), so tuning tightness gives instant feedback.
             self._last_summary = geometry.smart_bevel_edges(
-                obj, self._bevel_keys, self.width, self.segments,
+                obj, self._bevel_keys, self.width / self._length_scale(),
+                self.segments,
                 support=True, tightness=self.tightness, clean_ngons=True)
         else:
             self._last_summary = None
             geometry.bevel_object_edges(obj, self._bevel_keys,
-                                        self.width, self.segments)
+                                        self.width / self._length_scale(),
+                                        self.segments)
 
     def _set_value(self, v):
         self.width = max(0.0, v)
@@ -190,41 +197,25 @@ class HARDFLOW_OT_edge_bevel(_EdgePickModal, Operator):
 
     def _hud_lines(self, context, prefs):
         accent = tuple(prefs.line_color)[:3] + (1.0,)
-        dim = (0.72, 0.72, 0.72, 1.0)
         if not self.locked:
-            top = (("Hover an edge, then click to bevel", accent)
-                   if self._edge_key else ("Hover an edge to bevel", dim))
-        else:
-            typed = ("  [typing %s]" % self.typed) if self.typed else ""
-            loop = "  (loop x%d)" % len(self._bevel_keys or []) if self.loop else ""
-            if self.smart:
-                smart = "  SMART t=%.1f" % self.tightness
-                s = self._last_summary
-                if s:                          # live support / safety-barrier count
-                    smart += "  (+%d loops" % s.get('supports', 0)
-                    if s.get('skipped'):
-                        smart += ", %d clamped" % s['skipped']
-                    smart += ")"
-                # Expected fillet radius the bevel settles to under Subdivision
-                # (measured relation, ~= the bevel width). Feedback for modelers.
-                smart += "  ~r=%.3f m" % bevel.beveled_fillet_radius(
-                    self.width, self.segments)
-            else:
-                smart = ""
-            top = ("Width:  %.3f m%s    Segments %d%s%s"
-                   % (self.width, typed, self.segments, loop, smart), accent)
-        last = HARDFLOW_OT_edge_bevel._LAST_WIDTH
-        repeat = ("    R repeat %.3f m" % last) if last > 1e-6 else ""
-        tight = "    - / = tightness" if self.smart else ""
-        return [
-            top,
-            ("Click edge = lock    drag / type = width    [ ] segments    "
-             "L loop %s    S smart %s%s" % ('ON' if self.loop else 'OFF',
-                                            'ON' if self.smart else 'OFF', tight),
-             dim),
-            ("X snap %s    Enter / click apply%s    Esc cancel"
-             % ('ON' if self.snap else 'OFF', repeat), dim),
-        ]
+            return [(tr("Click an edge to bevel it"), accent)]
+        bits = [tr("Width: %s") % hud.length(self.width) + self._typed_note(),
+                tr("Segments: %d") % self.segments]
+        if self.loop:
+            bits.append(tr("Loop of %d edges") % len(self._bevel_keys or []))
+        lines = [("   ".join(bits), accent)]
+        if self.smart:
+            info = [tr("Smart: tightness %.1f") % self.tightness]
+            done = self._last_summary
+            if done:
+                info.append(tr("%d support loops") % done.get('supports', 0))
+                if done.get('skipped'):
+                    info.append(tr("%d sides too small") % done['skipped'])
+            # The radius the bevel settles to under Subdivision.
+            info.append(tr("Radius: %s") % hud.length(
+                bevel.beveled_fillet_radius(self.width, self.segments)))
+            lines.append("   ".join(info))
+        return lines
 
 
 class HARDFLOW_OT_loop_cut(_EdgePickModal, Operator):
@@ -236,6 +227,8 @@ class HARDFLOW_OT_loop_cut(_EdgePickModal, Operator):
     _snapshot_name = "hf_loopcut_base"
     allow_negative = False
     _hud_title = "Loop Cut"
+    _keys = keys.LOOP_CUT_KEYS
+    _typed_is_length = False
 
     def _init_tool(self, context, event):
         self.cuts = 1
@@ -298,21 +291,9 @@ class HARDFLOW_OT_loop_cut(_EdgePickModal, Operator):
 
     def _hud_lines(self, context, prefs):
         accent = tuple(prefs.line_color)[:3] + (1.0,)
-        dim = (0.72, 0.72, 0.72, 1.0)
         if not self.locked:
-            top = (("Hover an edge, then click to add a loop", accent)
-                   if self._edge_key else ("Hover an edge to loop-cut", dim))
-        elif self.cuts == 1:
-            typed = ("  [typing %s]" % self.typed) if self.typed else ""
-            slide = ("    slide %+.0f%%" % (self.slide * 100.0)
-                     if abs(self.slide) > 1e-3 else "")
-            top = ("Loop Cut    Cuts %d%s%s" % (self.cuts, typed, slide), accent)
-        else:
-            typed = ("  [typing %s]" % self.typed) if self.typed else ""
-            top = ("Loop Cut    Cuts %d%s" % (self.cuts, typed), accent)
-        drag = "drag = slide    " if self.cuts == 1 else ""
-        return [
-            top,
-            ("Click edge = insert    %s[ ] cuts    type = count    "
-             "Enter apply    Esc cancel" % drag, dim),
-        ]
+            return [(tr("Click an edge to add a loop across it"), accent)]
+        text = tr("Loops: %d") % self.cuts + self._typed_note()
+        if self.cuts == 1 and abs(self.slide) > 1e-3:
+            text += "   " + tr("Slide %+.0f%%") % (self.slide * 100.0)
+        return [(text, accent)]

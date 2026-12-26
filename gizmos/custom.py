@@ -9,12 +9,13 @@
 #
 # The owning GizmoGroup (see groups.py) fills in _obj / _axis_co / _axis_dir and
 # the placement matrix every refresh; this class only handles the drag.
-import bpy
 from bpy.types import Gizmo
 
 from .shapes import arrow_tris, ring_tris
 from ..preferences import get_prefs
 from ..core import geometry, grid, raycast
+from ..translations import tr
+from ..ui import draw as hud
 
 _ARROW = arrow_tris()
 
@@ -98,7 +99,8 @@ class HARDFLOW_GT_drag_extrude(Gizmo):
         self._distance = d
         self._apply()
         if context.area is not None:
-            context.area.header_text_set("Hardflow Push/Pull:  %.4f m" % d)
+            context.area.header_text_set(
+                tr("Distance: %s") % hud.length(d, signed=True))
             context.area.tag_redraw()
         return {'RUNNING_MODAL'}
 
@@ -146,14 +148,14 @@ class HARDFLOW_GT_drag_inset(Gizmo):
     is measured IN the face plane rather than along its normal: a ring pulled
     toward the face centre is the operation, where an arrow out of the surface
     would read as an extrude. The owning GizmoGroup fills in _obj / _axis_co /
-    _plane_dir and the placement matrix every refresh.
+    _plane_no and the placement matrix every refresh.
     """
 
     bl_idname = "HARDFLOW_GT_drag_inset"
 
     __slots__ = (
         "custom_shape",
-        "_obj", "_axis_co", "_plane_dir",
+        "_obj", "_axis_co", "_plane_no",
         "_base", "_thickness", "_d0", "_snap", "_dragging",
     )
 
@@ -171,20 +173,26 @@ class HARDFLOW_GT_drag_inset(Gizmo):
         self._thickness = 0.0
         self._obj = None
         self._axis_co = None
-        self._plane_dir = None
+        self._plane_no = None
+
+    def _radius_at(self, context, co):
+        """Distance from the face centre to the cursor in the face plane, or None
+        when the ray misses it. Measured radially, so the ring works the same
+        wherever it is grabbed: toward the middle always grows the inset."""
+        hit = raycast.ray_to_plane(context.region, context.region_data, co,
+                                   self._axis_co, self._plane_no)
+        return None if hit is None else (hit - self._axis_co).length
 
     def invoke(self, context, event):
-        if self._obj is None or self._plane_dir is None:
+        if self._obj is None or self._plane_no is None:
             return {'FINISHED'}      # not populated yet -> nothing to drag
         self._snap = get_prefs(context).snap_enabled
         self._thickness = 0.0
         self._dragging = True
         co = (event.mouse_region_x, event.mouse_region_y)
-        # Measure along an in-plane axis through the face centre, so dragging
-        # the ring toward the middle grows the inset.
-        self._d0 = raycast.closest_axis_distance(
-            context.region, context.region_data, co,
-            self._axis_co, self._plane_dir)
+        self._d0 = self._radius_at(context, co)
+        if self._d0 is None:
+            return {'FINISHED'}      # face seen edge-on: no way to measure
         geometry.flush_edit_mesh(self._obj)
         self._base = geometry.snapshot_mesh(self._obj, "hf_gizmo_inset")
         return {'RUNNING_MODAL'}
@@ -203,9 +211,10 @@ class HARDFLOW_GT_drag_inset(Gizmo):
 
     def _modal(self, context, event, tweak):
         co = (event.mouse_region_x, event.mouse_region_y)
-        d = self._d0 - raycast.closest_axis_distance(
-            context.region, context.region_data, co,
-            self._axis_co, self._plane_dir)
+        radius = self._radius_at(context, co)
+        if radius is None:
+            return {'RUNNING_MODAL'}
+        d = self._d0 - radius
         snap = self._snap
         if 'SNAP' in tweak:          # Ctrl inverts the snap state, like the tools
             snap = not snap
@@ -214,7 +223,7 @@ class HARDFLOW_GT_drag_inset(Gizmo):
         self._apply()
         if context.area is not None:
             context.area.header_text_set(
-                "Hardflow Offset:  %.4f m" % self._thickness)
+                tr("Thickness: %s") % hud.length(self._thickness))
             context.area.tag_redraw()
         return {'RUNNING_MODAL'}
 
@@ -224,7 +233,8 @@ class HARDFLOW_GT_drag_inset(Gizmo):
             return
         geometry.restore_edit_mesh(self._obj, self._base)
         if self._thickness > 1e-6:
-            geometry.edit_inset_faces(self._obj, self._thickness)
+            geometry.edit_inset_faces(
+                self._obj, self._thickness / geometry.length_scale(self._obj))
 
     def exit(self, context, cancel):
         if context.area is not None:

@@ -3,10 +3,16 @@
 A repeatable recipe for the README/docs demo GIFs — a consistent scene, a
 shot list, and a Windows capture → optimized-GIF pipeline.
 
-> Hardflow's tools are **interactive modal** operators (you drag the mouse and
-> the HUD updates live). There is no headless way to render them — the value is
-> the gesture itself, so these are real screen recordings. This guide makes them
-> fast to shoot and consistent.
+## The quick way: `record_demos.py`
+
+The clips in `docs/gifs/` come from [`record_demos.py`](record_demos.py). It opens
+Blender, plays the mouse and keys of a clip into the real tools and photographs the
+viewport after each step, so a clip can be made again after a change to the
+interface. The commands are at the top of the script; each clip is one short function
+there. Look at the result before committing it: a changed shortcut shows up as a clip
+where nothing happens.
+
+The rest of this page is for recording a clip by hand.
 
 ## 1. Set up the scene
 
@@ -45,7 +51,7 @@ cleanly. Keys below match the defaults (see the README key table).
 | 6 | **Offset → recess** | Plate | Offset tool → drag inset → `E` → drag depth | The instant panel/recess. |
 | 7 | **Edge Bevel + Smart** | Plate | Edge Bevel → drag width, `[ ]` segments, `S` Smart Bevel | Show the `+N loops` HUD readout. |
 | 8 | **Loop Cut** | Plate | Loop Cut → hover edge, `[ ]` count, drag to slide | Object-mode, no Edit Mode. |
-| 9 | **HardFlow Mode** | Plate | `Ctrl+Shift+X` → click points → `Tab` verb cycle (Knife → Extrude → Cut) | Show the framed HUD + plane guides. |
+| 9 | **Depth + presets** | Plate | Draw a box, move for the depth, click → place an M6 preset → edit it in **Cuts** | Show the F1 key list once. |
 | 10 | **Pipe / Sweep** | Plate | Pipe over the surface, `P` to cycle round/square, or Sweep an L/I section | Surface-draping curve. |
 | 11 | **Decal** | Plate | Decals ▸ Panel → hover, wheel to scale, `[ ]` roll, click | Show the live preview under the cursor. |
 | 12 | **Pie menu** | anything | `Alt+Q`, glide to a category | Quick, brand-y opener GIF. |

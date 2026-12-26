@@ -42,5 +42,4 @@ that turns pure `core/` logic into a working add-on.
   and real bpy props + `execute()` so F9 "Adjust Last Operation" re-applies.
 - `bpy` doesn't run outside Blender — verify bpy paths with the headless suite;
   push anything a human must click into `tests/manual_checklist.md`.
-- Prefer the shared bases (`face_tool._FaceDragModal`, `pipe._CurveDraw`,
-  `hardflow_mode._HardflowModeModal`) over a bespoke modal loop.
+- Prefer the shared bases (`face_tool._FaceDragModal`, `pipe._CurveDraw`) over a bespoke modal loop.

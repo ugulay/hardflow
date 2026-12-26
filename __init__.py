@@ -6,21 +6,24 @@ from bpy.props import PointerProperty
 from . import preferences, keymaps, gizmos, translations
 from .operators import (draw_cut, cutters, pipe, decals,
                         boolean_ops, assets, push_pull, offset,
-                        construction, hardops, edge_tool, hardflow_mode,
+                        construction, hardops, edge_tool, presets,
                         trim_editor, mirror, drop, gameready,
-                        unwrap, bake)
+                        unwrap, bake, cut_params, surface)
 from .ui import (pie, menu, panel, decal_panel, decal_library, asset_panel,
                  trim_panel, shelf)
 
 # Registration order doesn't matter, but keep it tidy:
 _classes = (
     preferences.HARDFLOW_Preferences,
+    cut_params.HARDFLOW_CutParams,
+    cut_params.HARDFLOW_OT_rebuild_cut,
     draw_cut.HARDFLOW_OT_draw,
     boolean_ops.HARDFLOW_OT_boolean,
     pipe.HARDFLOW_OT_pipe,
     pipe.HARDFLOW_OT_cable,
     pipe.HARDFLOW_OT_sweep,
     pipe.HARDFLOW_OT_path_detail,
+    surface.HARDFLOW_OT_surface,
     push_pull.HARDFLOW_OT_push_pull,
     offset.HARDFLOW_OT_offset,
     edge_tool.HARDFLOW_OT_edge_bevel,
@@ -32,9 +35,8 @@ _classes = (
     unwrap.HARDFLOW_OT_unwrap,
     gameready.HARDFLOW_OT_audit,
     gameready.HARDFLOW_OT_audit_fix,
-    hardflow_mode.HARDFLOW_OT_mode_knife,
-    hardflow_mode.HARDFLOW_OT_mode_extrude,
-    hardflow_mode.HARDFLOW_OT_mode_cut,
+    presets.HARDFLOW_OT_save_cut_preset,
+    presets.HARDFLOW_OT_remove_cut_preset,
     construction.HARDFLOW_OT_add_primitive,
     construction.HARDFLOW_OT_add_guide,
     construction.HARDFLOW_OT_add_grid,
@@ -98,10 +100,14 @@ _classes = (
     menu.HARDFLOW_MT_menu_display,
     menu.HARDFLOW_MT_menu_decals,
     menu.HARDFLOW_MT_menu_assets,
+    menu.HARDFLOW_MT_cut_presets,
+    menu.HARDFLOW_MT_cut_presets_remove,
+    menu.HARDFLOW_MT_context,
     # Panels, grouped by the sidebar tab they live in. A sub-panel's parent
     # must already be registered, so every parent precedes its children.
     # --- tab "Hardflow": model it ---
     panel.HARDFLOW_PT_tools,
+    panel.HARDFLOW_PT_cuts,
     panel.HARDFLOW_PT_build,
     panel.HARDFLOW_PT_edit,
     panel.HARDFLOW_PT_curves,
@@ -141,6 +147,9 @@ def register():
     bpy.types.Image.hardflow_trim = PointerProperty(
         type=trim_editor.HARDFLOW_TrimSheet)
     bpy.types.Scene.hardflow_trim_image = PointerProperty(type=bpy.types.Image)
+    # How a non-destructive cutter was drawn, so the cut stays editable.
+    bpy.types.Object.hardflow_cut = PointerProperty(
+        type=cut_params.HARDFLOW_CutParams)
     panel.register()       # the persistent Boolean draw-mode Scene property
     decal_library.register()
     menu.register()        # header dropdown (after the menu classes exist)
@@ -166,6 +175,8 @@ def unregister():
     panel.unregister()
     gizmos.unregister()
     translations.unregister()
+    if hasattr(bpy.types.Object, "hardflow_cut"):
+        del bpy.types.Object.hardflow_cut
     if hasattr(bpy.types.Scene, "hardflow_trim_image"):
         del bpy.types.Scene.hardflow_trim_image
     if hasattr(bpy.types.Image, "hardflow_trim"):

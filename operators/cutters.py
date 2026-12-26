@@ -35,8 +35,8 @@ class HARDFLOW_OT_apply_cutters(Operator):
     @classmethod
     def poll(cls, context):
         obj = context.active_object
-        return bool(obj) and any(m.name.startswith("HF_Bool")
-                                 for m in obj.modifiers)
+        return (context.mode == 'OBJECT' and obj is not None
+                and any(m.name.startswith("HF_Bool") for m in obj.modifiers))
 
     def execute(self, context):
         obj = context.active_object
@@ -86,17 +86,19 @@ class HARDFLOW_OT_apply_cutters(Operator):
         on total failure the modifier is left live (non-destructive) so nothing is
         silently lost."""
         cutter = getattr(mod, "object", None)
+        shared = boolean.make_single_user(obj)
         for repair in (False, True):
             if repair and mod.type == 'BOOLEAN':
-                mod.solver = 'FAST'
+                mod.solver = boolean.coerce_solver('FAST')
                 if cutter is not None:
                     boolean.recalc_normals(cutter)
             try:
-                with context.temp_override(active_object=obj, object=obj):
-                    bpy.ops.object.modifier_apply(modifier=mod.name)
+                boolean.apply_modifier(context, obj, mod.name)
                 return True
             except RuntimeError:
                 continue
+        if shared is not None:
+            boolean.relink_mesh(obj, shared)
         return False
 
 
@@ -125,8 +127,7 @@ class HARDFLOW_OT_select_cutter(Operator):
 class HARDFLOW_OT_remove_cutter(Operator):
     bl_idname = "object.hardflow_remove_cutter"
     bl_label = "Delete Cutter"
-    bl_description = ("Delete the cutter from the scene; boolean modifiers using "
-                      "it become ineffective (reversible with undo)")
+    bl_description = "Remove this cut: its cutter and the modifiers that use it"
     bl_options = {'REGISTER', 'UNDO'}
 
     name: StringProperty()
@@ -135,6 +136,10 @@ class HARDFLOW_OT_remove_cutter(Operator):
         cutter = bpy.data.objects.get(self.name)
         if cutter is None:
             return {'CANCELLED'}
+        for obj in bpy.data.objects:
+            for mod in [m for m in obj.modifiers
+                        if m.type == 'BOOLEAN' and m.object == cutter]:
+                obj.modifiers.remove(mod)
         bpy.data.objects.remove(cutter, do_unlink=True)
         return {'FINISHED'}
 

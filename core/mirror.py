@@ -27,7 +27,7 @@ def axis_from_direction(direction):
     the front of a model and pressing mirror should mirror across X, the axis
     you see left-right... which is NOT this axis. Callers pass the axis they
     want resolved -- `axis_from_direction(view)` gives the axis you are looking
-    ALONG (use `screen_axis` for the left-right one). Ties break X > Y > Z so
+    ALONG (`screen_axis` takes the view's right vector instead). Ties break X > Y > Z so
     the result is deterministic on a perfect 45 deg view."""
     best, best_mag = 'X', -1.0
     for i, axis in enumerate(AXES):
@@ -37,27 +37,17 @@ def axis_from_direction(direction):
     return best
 
 
-def screen_axis(direction):
-    """The axis to mirror across for a view pointing along `direction`: the
-    largest axis that is NOT the one you are looking along.
+def screen_axis(right):
+    """The axis to mirror across: the one running left-right on screen, given the
+    view's `right` vector.
 
-    Mirroring across the view axis is almost never what a modeler wants (it
+    Mirroring across the view's depth is almost never what a modeler wants (it
     would fold the model toward/away from the camera); mirroring left-right is.
-    With the depth axis removed, the remaining dominant axis is that one. Ties
-    break X > Y > Z."""
-    depth = axis_from_direction(direction)
-    best, best_mag = None, -1.0
-    for i, axis in enumerate(AXES):
-        if axis == depth:
-            continue
-        mag = abs(direction[i])
-        if mag > best_mag + 1e-12:
-            best, best_mag = axis, mag
-    # A perfectly axis-aligned view leaves two zero components: pick the first
-    # remaining axis rather than returning None.
-    if best is None:
-        best = next(a for a in AXES if a != depth)
-    return best
+    Taken from the right vector, not guessed from the look direction: tilting the
+    view down must not turn a left-right mirror into a top-bottom one. Pass the
+    vector in the space the mirror happens in (the object's own, when it is
+    rotated). Ties break X > Y > Z."""
+    return axis_from_direction(right)
 
 
 def use_axis_flags(axis):

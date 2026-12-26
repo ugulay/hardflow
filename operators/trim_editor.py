@@ -18,6 +18,7 @@ from bpy.props import (BoolProperty, CollectionProperty, FloatProperty,
 from bpy_extras.io_utils import ImportHelper
 
 from ..core import atlas
+from ..translations import tr
 from ..ui import draw as hud
 from . import decals
 
@@ -397,24 +398,21 @@ class HARDFLOW_OT_trim_editor(Operator):
 
     def _draw_hud(self, region):
         lines = [
-            "LMB drag: new region · click: select · handles: resize",
-            "C: split │ · Shift+C: split ─ · X: delete · A: add · Tab: next",
-            "Snap: %s (1/%d) — G toggle · [ ] / wheel density"
-            % ("on" if self._snap else "off", self._div),
+            tr("Drag: new region · Click: select · Handles: resize"),
+            tr("Snap 1/%d · [ ] or Wheel: density") % self._div,
         ]
         act = self._active()
         if act is not None:
             aw, ah = self._image.size[0], self._image.size[1]
             pw, ph = atlas.rect_pixels(_rect(act), aw or 0, ah or 0)
-            lines.append(("Region '%s':  %d × %d px" % (act.name,
+            lines.append((tr("Region %s: %d × %d px") % (act.name,
                           round(pw), round(ph)), (1.0, 0.9, 0.2, 1.0)))
-        lines.append("Enter: apply · Esc: cancel")
-        hud.draw_hud(region, lines, title="Trim Sheet Editor")
+        edge = hud.draw_hud(region, lines, title="Trim Sheet Editor")
         hud.draw_shortcut_bar(region, [
             ("C", "Split │"), ("Sh+C", "Split ─"), ("X", "Delete"),
             ("A", "Add"), ("Tab", "Next"), ("G", "Snap", self._snap),
             ("Enter", "Apply"), ("Esc", "Cancel"),
-        ])
+        ], left=edge)
 
 
 # --- region management ops (N-panel) -----------------------------------------

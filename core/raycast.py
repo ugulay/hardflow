@@ -71,7 +71,7 @@ def basis_from_normal(normal, up_hint=Vector((0.0, 0.0, 1.0))):
 def view_basis(rv3d, origin):
     """(origin, right, up, normal) for a VIEW-facing construction plane through
     `origin`: perpendicular to the view direction, with the screen's right/up
-    axes. The one shared VIEW-plane basis (draw_cut + the HardFlow Mode shell);
+    axes. The one shared VIEW-plane basis (the draw tool);
     callers pass their own origin (active object, or the 3D cursor)."""
     right, up = view_right_up(rv3d)
     return origin, right, up, view_direction(rv3d)
@@ -137,10 +137,12 @@ def ray_cast_surface(context, region, rv3d, coord, ignore=None):
     return location, normal, obj
 
 
-def face_edge_tangent(obj, index, matrix, normal, near_point=None):
+def face_edge_tangent(obj, index, matrix, normal, near_point=None,
+                      depsgraph=None):
     """World-space tangent aligned to an edge of obj's face `index`, projected
-    onto the surface plane, or None when the face can't be read (bad index /
-    generative modifiers). Uses the base mesh, matching the Push/Pull index clamp.
+    onto the surface plane, or None when the face can't be read (bad index).
+    `index` is a base-mesh face unless `depsgraph` is given: a ray hit numbers
+    faces on the EVALUATED mesh, so callers passing one on must pass that too.
     The shared glue that gives the surface tools their smart, edge-aligned
     orientation (the projection math lives in decal_math.dominant_tangent).
 
@@ -152,11 +154,12 @@ def face_edge_tangent(obj, index, matrix, normal, near_point=None):
     from . import decal_math
     if obj is None or getattr(obj, 'type', None) != 'MESH':
         return None
-    polys = obj.data.polygons
+    mesh = obj.data if depsgraph is None else obj.evaluated_get(depsgraph).data
+    polys = mesh.polygons
     if index < 0 or index >= len(polys):
         return None
     rot = matrix.to_3x3()
-    verts = obj.data.vertices
+    verts = mesh.vertices
     vids = list(polys[index].vertices)
     if near_point is not None:
         # Align to the face edge whose segment is closest to near_point.
@@ -188,13 +191,14 @@ def surface_basis_at(context, region, rv3d, screen_co, ignore=None):
     start on -- correct on non-rectangular / boolean-cut faces). Falls back to the
     view's up when no edge is found; returns None if the ray misses geometry.
     `ignore` skips objects (e.g. a tool's live preview cage). The one shared
-    surface-plane pick behind draw_cut's SURFACE plane and the HardFlow Mode
-    shell -- so both foreshorten a drawn shape onto the same picked face."""
+    surface-plane pick behind the draw tool's SURFACE plane, so a drawn shape
+    foreshortens onto the picked face."""
     hit = ray_cast_surface_ex(context, region, rv3d, screen_co, ignore)
     if hit is None:
         return None
     location, normal, obj, index, matrix = hit
-    up_hint = face_edge_tangent(obj, index, matrix, normal, near_point=location)
+    up_hint = face_edge_tangent(obj, index, matrix, normal, near_point=location,
+                                depsgraph=context.evaluated_depsgraph_get())
     if up_hint is None:
         _vr, up_hint = view_right_up(rv3d)
     right, up, n = basis_from_normal(normal, up_hint=up_hint)

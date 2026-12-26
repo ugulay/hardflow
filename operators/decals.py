@@ -15,6 +15,7 @@ from bpy_extras.io_utils import ImportHelper
 
 from ..core import raycast, decal, decal_math, decal_image, atlas
 from ..preferences import get_prefs
+from ..translations import tr
 from ..ui import draw as hud
 
 
@@ -218,18 +219,18 @@ class HARDFLOW_OT_place_decal(Operator):
         region, rv3d = context.region, context.region_data
         label = (self._image.name if self._image is not None
                  else self.decal_type.capitalize())
-        lines = ["Decal (%s) — click place · wheel scale · [ ] roll · Esc cancel"
-                 % label,
-                 "Size: %.3f m" % self.size]
+        lines = [tr("Decal: %s") % tr(label),
+                 tr("Click place · Wheel size · [ ] roll · Esc cancel"),
+                 tr("Size: %s") % hud.length(self.size)]
         regs = self._regions()
         if regs is not None:
             n = len(regs)
             r = regs[self.region_index % n]
-            lines.append("Trim region '%s' %d/%d (Up/Down)"
+            lines.append(tr("Trim region: %s %d/%d (Up/Down)")
                          % (r.name, self.region_index % n + 1, n))
         elif self._is_trim():
             cells = self.trim_cols * self.trim_rows
-            lines.append("Trim cell %d/%d (Up/Down) — %dx%d sheet"
+            lines.append(tr("Trim cell %d/%d (Up/Down), %dx%d sheet")
                          % (self.trim_index % cells + 1, cells,
                             self.trim_cols, self.trim_rows))
 
@@ -253,7 +254,7 @@ class HARDFLOW_OT_place_decal(Operator):
             lines.append("Target: %s" % tgt)
         elif self._screen is not None:
             hud.draw_points([self._screen], (1.0, 0.3, 0.3, 1.0))
-            lines.append("No surface under cursor")
+            lines.append(tr("No surface under cursor"))
 
         hud.draw_hud(region, lines)
 
@@ -805,14 +806,19 @@ class HARDFLOW_OT_library_rename(Operator):
             self.report({'WARNING'}, "File not found")
             return {'CANCELLED'}
         ext = os.path.splitext(self.filepath)[1]
-        dest = os.path.join(os.path.dirname(self.filepath),
-                            self.new_name + ext)
+        name = decal_image.safe_filename(self.new_name)
+        dest = os.path.join(os.path.dirname(self.filepath), name + ext)
+        # os.rename silently replaces an existing file outside Windows. A change
+        # of letter case names the same file and is fine.
+        if os.path.exists(dest) and not os.path.samefile(dest, self.filepath):
+            self.report({'WARNING'}, "%s%s already exists" % (name, ext))
+            return {'CANCELLED'}
         try:
             os.rename(self.filepath, dest)
         except OSError as ex:
             self.report({'ERROR'}, "Rename failed: %s" % ex)
             return {'CANCELLED'}
-        self.report({'INFO'}, "Renamed to %s%s" % (self.new_name, ext))
+        self.report({'INFO'}, "Renamed to %s%s" % (name, ext))
         return {'FINISHED'}
 
 

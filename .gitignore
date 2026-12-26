@@ -7,3 +7,4 @@ __pycache__/
 .vscode/
 .idea/
 promo/out/
+.ruff_cache/

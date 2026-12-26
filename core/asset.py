@@ -11,6 +11,7 @@ import bpy
 from mathutils import Matrix
 
 from . import decal_math, boolean
+from .scene import ensure_collection
 
 
 ASSET_COLLECTION = "Hardflow Assets"
@@ -19,11 +20,7 @@ ASSET_COLLECTION = "Hardflow Assets"
 def asset_collection(context):
     """Get/create the collection that gathers placed assets (mirrors
     core/boolean.py cutter_collection and core/decal.py decal_collection)."""
-    coll = bpy.data.collections.get(ASSET_COLLECTION)
-    if coll is None:
-        coll = bpy.data.collections.new(ASSET_COLLECTION)
-        context.scene.collection.children.link(coll)
-    return coll
+    return ensure_collection(context, ASSET_COLLECTION)
 
 
 def load_blend_objects(filepath, link=False, names=None):

@@ -10,6 +10,7 @@
 import importlib.util
 import math
 import os
+import sys
 import tempfile
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -39,6 +40,7 @@ bevel = _load("bevel")
 preview_cache = _load("preview_cache")
 parallax = _load("parallax")
 hud = _load("hud")
+units = _load("units")
 hardsurface = _load("hardsurface")
 topology = _load("topology")
 modifiers = _load("modifiers")
@@ -913,7 +915,7 @@ def test_scan_assets():
         assert all(os.path.isfile(p) for _n, p in items)
 
 
-# --- command: reversible-operation journal (HardFlow Mode undo) -------------
+# --- command: reversible-operation journal ------------------------------
 
 class _Journal:
     """A tiny do/undo probe: applies a token to a shared list, reverts by
@@ -1265,6 +1267,15 @@ def test_shortcut_bar_layout_single_row_has_no_rows_offset():
     lay = hud.shortcut_bar_layout([80.0, 80.0], 1000.0, gap=8.0)
     assert lay['rows'] == [0, 0]
     assert abs(lay['bar'][3] - 26.0) < 1e-9
+
+
+def test_shortcut_bar_layout_moves_aside_for_the_corner_panel():
+    lay = hud.shortcut_bar_layout([200.0, 200.0], 1000.0, gap=8.0, left=400.0)
+    assert lay['bar'][0] >= 400.0
+    assert lay['bar'][0] + lay['bar'][2] <= 1000.0 - 24.0
+    # no room beside the panel: the normal layout, not a bar off the screen
+    assert (hud.shortcut_bar_layout([200.0], 500.0, left=400.0)
+            == hud.shortcut_bar_layout([200.0], 500.0))
 
 
 def test_shortcut_bar_layout_empty():
@@ -1755,19 +1766,12 @@ def test_mirror_axis_from_direction_dominant_and_ties():
     assert mirror.axis_from_direction((0.7071, -0.7071, 0.0)) == 'X'
 
 
-def test_mirror_screen_axis_is_never_the_view_axis():
-    # Front view (looking along -Y): mirroring across Y would fold the model
-    # toward the camera; the left-right axis is X.
-    assert mirror.screen_axis((0.0, -1.0, 0.0)) == 'X'
-    # Side view (looking along X): left-right is Y.
-    assert mirror.screen_axis((1.0, 0.0, 0.0)) == 'Y'
-    # Top view (looking down -Z): X wins the tie over Y.
-    assert mirror.screen_axis((0.0, 0.0, -1.0)) == 'X'
-    # A tilted 3/4 view: depth is Z, so the mirror axis is the bigger of X/Y.
-    assert mirror.screen_axis((0.3, -0.5, -0.8)) == 'Y'
-    for d in ((0.0, -1.0, 0.0), (1.0, 0.0, 0.0), (0.0, 0.0, -1.0),
-              (0.3, -0.5, -0.8), (-0.9, 0.1, 0.0)):
-        assert mirror.screen_axis(d) != mirror.axis_from_direction(d)
+def test_mirror_screen_axis_follows_the_views_right():
+    assert mirror.screen_axis((1.0, 0.0, 0.0)) == 'X'      # front / top view
+    assert mirror.screen_axis((0.0, -1.0, 0.0)) == 'Y'     # side view
+    # Front view tilted well down: right stays level, so it is still X -- the
+    # look direction alone would have suggested Z.
+    assert mirror.screen_axis((0.98, -0.17, 0.0)) == 'X'
 
 
 def test_mirror_keep_positive_side_follows_the_camera():
@@ -2308,6 +2312,212 @@ def test_bake_output_naming():
     assert bake.image_name('bolt_low', 'AO') == 'bolt_ao'
     assert bake.image_name('bolt', 'NORMAL') == 'bolt_normal'
     assert bake.cage_name('bolt_low') == 'bolt_low_cage'
+
+
+# --- boolean verdict, cut recipes, surfaces -----------------------------------
+
+def _load_pkg(name):
+    """Like _load, for a core module that imports its pure siblings: they
+    resolve inside a stand-in package, so core/__init__ (bpy) never runs."""
+    import types
+    pkg = sys.modules.get("hf_pure")
+    if pkg is None:
+        pkg = types.ModuleType("hf_pure")
+        pkg.__path__ = [os.path.join(_ROOT, "core")]
+        sys.modules["hf_pure"] = pkg
+    return importlib.import_module("hf_pure." + name)
+
+
+boolcheck = _load("boolcheck")
+surface = _load("surface")
+cutshape = _load_pkg("cutshape")
+presets = _load_pkg("presets")
+
+
+def _recipe(**over):
+    base = dict(cutshape.DEFAULTS, shape='BOX', a=[0, 0], b=[2, 1],
+                outline=[[0, 0], [2, 0], [2, 1], [0, 1]],
+                basis=[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], depth=1.0)
+    base.update(over)
+    return base
+
+
+def test_boolcheck_verdicts():
+    cube = (8, 6, (0.0, 0.0, 0.0, 1.0, 1.0, 1.0))
+    assert boolcheck.classify(cube, (0, 0, (0.0,) * 6)) == boolcheck.EMPTY
+    assert boolcheck.classify(cube, cube) == boolcheck.UNCHANGED
+    # solver round-off is not a cut; a real change with equal counts is
+    noisy = (8, 6, (1e-9, 0.0, 0.0, 1.0 + 1e-9, 1.0, 1.0))
+    assert boolcheck.classify(cube, noisy) == boolcheck.UNCHANGED
+    moved = (8, 6, (0.1, 0.0, 0.0, 1.0, 1.0, 1.0))
+    assert boolcheck.classify(cube, moved) == boolcheck.OK
+
+
+def test_cutshape_recipe_round_trips_and_scales():
+    r = cutshape.loads(cutshape.dumps(_recipe(scale=(2.0, 1.0))))
+    w, h = cutshape.extents(cutshape.uv_sets(r)[0])
+    assert abs(w - 4.0) < 1e-9 and abs(h - 1.0) < 1e-9
+    for junk in ("", None, "[]", "{}", "not json"):
+        assert cutshape.loads(junk) is None
+
+
+def test_cutshape_one_sided_depth_is_whole():
+    # The builder centres its volume on the corners, so a one-sided cut must be
+    # shifted: the full depth lies on the asked side, not half of it.
+    for side in (-1, 1):
+        sets, thick = cutshape.prism_sets(_recipe(side=side, depth=1.0))
+        z = sets[0][0][0][2]
+        n = sets[0][1][2]
+        far = max((z + s * thick / 2) * side * n for s in (-1, 1))
+        near = min((z + s * thick / 2) * side * n for s in (-1, 1))
+        assert abs(far - 1.0) < 0.02 and -0.02 < near <= 0.0, (near, far)
+
+
+def test_cutshape_round_corners():
+    square = [(0, 0), (4, 0), (4, 4), (0, 4)]
+    out = cutshape.round_corners(square, 1.0, 4)
+    assert len(out) == 4 * 5
+    assert cutshape.extents(out) == (4.0, 4.0)
+    assert (0, 0) not in out
+    # an oversized radius shrinks instead of overlapping
+    big = cutshape.round_corners(square, 100.0, 4)
+    assert all(-1e-9 <= c <= 4 + 1e-9 for p in big for c in p)
+    assert cutshape.round_corners(square, 0.0) == square
+
+
+def test_cutshape_resegment():
+    pts = cutshape.shape_points('NGON', (0, 0), (1, 0), 6)
+    r = _recipe(shape='NGON', a=[0, 0], b=[1, 0], sides=6, outline=pts)
+    assert cutshape.can_resegment(r)
+    assert len(cutshape.resegment(r, 8)['outline']) == 8
+    # an outline its anchors don't reproduce is left as it was drawn
+    skew = dict(r, outline=[(u * 2, v) for u, v in pts])
+    assert cutshape.resegment(skew, 8)['outline'] == skew['outline']
+
+
+def test_surface_loft_passes_through_sections():
+    a = [(0, 0, 0), (1, 0, 0)]
+    b = [(1, 1, 0), (0, 1, 0)]            # drawn the other way round
+    rows = surface.loft_grid([a, b], spans=4, steps=2)
+    assert len(rows) == 3 and all(len(r) == 5 for r in rows)
+    assert math.dist(rows[0][0], (0, 0, 0)) < 1e-9
+    assert math.dist(rows[-1][0], (0, 1, 0)) < 1e-9     # aligned, no bow-tie
+    assert surface.loft_grid([a]) is None
+
+
+def test_surface_coons_patch_keeps_its_boundary():
+    c = [[(0, 0, 0), (0.5, 0, 1), (1, 0, 0)], [(1, 0, 0), (1, 1, 0)],
+         [(0, 1, 0), (1, 1, 0)], [(0, 0, 0), (0, 1, 0)]]
+    sides = surface.boundary_loop(c, tol=1e-6)
+    assert sides is not None
+    rows = surface.coons_patch(*sides, spans_u=8, spans_v=8)
+    corners = [rows[0][0], rows[0][-1], rows[-1][0], rows[-1][-1]]
+    for want in ((0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0)):
+        assert min(math.dist(want, p) for p in corners) < 1e-9
+    assert any(math.dist((0.5, 0, 1), p) < 1e-6 for r in rows for p in r)
+    c[3] = [(5, 5, 5), (6, 6, 6)]
+    assert surface.boundary_loop(c, tol=1e-6) is None
+
+
+def test_surface_birail_scales_with_the_rails():
+    prof = [(0, 0, 0), (0.5, 0, 0.5), (1, 0, 0)]
+    rows = surface.birail_grid(prof, [(0, 0, 0), (0, 4, 0)],
+                               [(1, 0, 0), (2, 4, 0)], spans=2, steps=4)
+    assert math.dist(rows[0][0], (0, 0, 0)) < 1e-6
+    assert math.dist(rows[-1][0], (0, 4, 0)) < 1e-6
+    assert math.dist(rows[-1][-1], (2, 4, 0)) < 1e-6
+    assert rows[-1][1][2] > rows[0][1][2] > 0.0     # wider gap, taller arch
+
+
+# --- units -------------------------------------------------------------------
+
+def test_units_format_follows_the_scene():
+    f = units.format_length
+    assert f(0.005, 'METRIC', 'MILLIMETERS') == "5.00 mm"
+    assert f(1.5) == "1.500 m"
+    assert f(0.005, 'METRIC', 'ADAPTIVE') == "5.00 mm"
+    assert f(0.05, 'METRIC', 'ADAPTIVE') == "5.00 cm"
+    assert f(0.0254, 'IMPERIAL', 'INCHES') == '1.000"'
+    assert f(5.0, 'METRIC', 'MILLIMETERS', scale=0.001) == "5.00 mm"
+    assert f(2.0, 'NONE', signed=True) == "+2.000"
+
+
+def test_units_parse_typed_text():
+    p = units.parse_length
+    assert abs(p("5mm") - 0.005) < 1e-12
+    assert abs(p("5", unit='MILLIMETERS') - 0.005) < 1e-12
+    assert abs(p("-2.5 cm") + 0.025) < 1e-12
+    assert abs(p("5'3\"") - (5 * 0.3048 + 3 * 0.0254)) < 1e-12
+    assert abs(p("5mm", scale=0.001) - 5.0) < 1e-9
+    assert p("3", system='NONE') == 3.0
+    for bad in ("", "-", ".", "5x", "mm", "5 5q"):
+        assert p(bad) is None, bad
+
+
+def test_units_letters_only_continue_a_number():
+    ok = units.accepts
+    assert ok("", "5") and ok("5", "m") and ok("5m", "m") and ok("5", ".")
+    assert not ok("", "m") and not ok("", ".")
+    assert not ok("5", "x") and not ok("5mm", "m") and not ok("5.2", ".")
+
+
+# --- presets -----------------------------------------------------------------
+
+def test_presets_builtin_sizes():
+    ids = [i for i, _label, _r in presets.BUILTIN]
+    assert len(ids) == len(set(ids))
+    for pid, _label, data in presets.BUILTIN:
+        r = presets.build(data)
+        assert r is not None and cutshape.prism_sets(
+            dict(r, basis=[(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)])), pid
+    m3 = presets.build(dict((i, r) for i, _l, r in presets.BUILTIN)['M3'])
+    w, _h = cutshape.extents(m3['outline'])
+    assert abs(w - 0.0034) < 1e-4
+
+
+def test_presets_forget_the_place_and_survive_the_file():
+    placed = dict(cutshape.DEFAULTS, shape='BOX', a=(4, 4), b=(6, 5),
+                  outline=[(4, 4), (6, 4), (6, 5), (4, 5)], depth=0.5,
+                  basis=[(9, 9, 9), (1, 0, 0), (0, 1, 0), (0, 0, 1)])
+    saved = presets.from_recipe(placed, scale=0.001)
+    assert 'basis' not in saved
+    back = presets.build(presets.loads(presets.dumps({"Mine": saved}))["Mine"])
+    us = [p[0] for p in back['outline']]
+    assert abs(max(us) - 0.001) < 1e-12 and abs(min(us) + 0.001) < 1e-12
+    assert abs(back['depth'] - 0.0005) < 1e-12
+    for broken in ("", "[]", '{"presets": 3}', '{"presets": {"x": {"a": 1}}}'):
+        assert presets.loads(broken) == {}, broken
+
+
+# --- depth drag, key list columns ---------------------------------------------
+
+def test_drag_depth_click_axis_and_head_on():
+    d = transform.drag_depth
+    assert d((3, 3), (0, 100), 100) == (0.0, 0)              # still a click
+    assert d((0, 50), (0, 100), 100) == (0.5, 1)
+    assert d((0, -50), (0, 100), 100) == (0.5, -1)
+    assert d((30, 40), (0, 0), 100) == (0.5, 0)              # looking down it
+    assert d((30, 40), (0, 0), 0) == (0.0, 0)
+
+
+def test_flow_columns_keeps_order_and_room():
+    assert hud.flow_columns([3, 3, 3], 6) == [[0, 1], [2]]
+    assert hud.flow_columns([9, 1], 6) == [[0], [1]]
+    assert hud.flow_columns([], 6) == []
+
+
+# --- translations --------------------------------------------------------------
+
+def test_every_interface_string_has_turkish():
+    import re
+    ui_strings = _load("ui_strings", "tools")
+    known = ui_strings.catalog()
+    missing = [s for s in ui_strings.collect() if s not in known]
+    assert not missing, missing[:10]
+    # A template must keep its fields, or filling it raises while drawing.
+    field = re.compile(r"%[-+.0-9]*[sdfx]|%%")
+    for src, dst in known.items():
+        assert field.findall(src) == field.findall(dst), src
 
 
 def _run_all():

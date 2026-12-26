@@ -10,6 +10,7 @@ import bmesh
 from mathutils import Matrix, Vector
 
 from . import decal_math
+from .scene import ensure_collection
 
 
 DECAL_COLLECTION = "Hardflow Decals"
@@ -25,11 +26,7 @@ DECAL_TYPES = (
 def decal_collection(context):
     """Get/create the collection that gathers decals (mirrors
     core/boolean.py cutter_collection)."""
-    coll = bpy.data.collections.get(DECAL_COLLECTION)
-    if coll is None:
-        coll = bpy.data.collections.new(DECAL_COLLECTION)
-        context.scene.collection.children.link(coll)
-    return coll
+    return ensure_collection(context, DECAL_COLLECTION)
 
 
 def build_decal_mesh(width, height, name="hf_decal", uv_rect=(0.0, 0.0, 1.0, 1.0),

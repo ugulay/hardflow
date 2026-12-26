@@ -6,6 +6,8 @@ from bpy.props import EnumProperty, PointerProperty
 from .. import preferences
 from ..preferences import get_prefs
 from ..core import boolean
+from ..operators import cut_params
+from . import keys, widgets
 
 
 # Persistent Boolean draw operation for the N-panel: pick the operation once
@@ -21,15 +23,27 @@ DRAW_MODE_ITEMS = [
     ('KNIFE', "Knife", "Score the surface only (zero-depth cut)"),
 ]
 
-# Shape launchers for the Boolean draw grid: (shape id, label, icon).
+# Shape launchers for the draw grid: (shape id, label, icon).
 DRAW_SHAPE_ITEMS = [
     ('BOX', "Box", 'MESH_PLANE'),
     ('CIRCLE', "Circle", 'MESH_CIRCLE'),
+    ('POLY', "Polygon", 'MESH_DATA'),
     ('NGON', "N-gon", 'MESH_CYLINDER'),
     ('SLOT', "Slot", 'MESH_CAPSULE'),
     ('STAR', "Star", 'SOLO_ON'),
     ('ARC', "Arc", 'MOD_SIMPLEDEFORM'),
     ('VENT', "Vent", 'ALIGN_JUSTIFY'),
+]
+
+# The drawing plane as the tool header shows it.
+DRAW_PLANE_ITEMS = [
+    ('AUTO', "Default Plane", "The default plane from the preferences"),
+    ('VIEW', "View", "Perpendicular to the view"),
+    ('SURFACE', "Surface", "Aligned to the face under the first click"),
+    ('EDGES', "Edges", "Aligned to the selected edges (Edit Mode)"),
+    ('X', "X", "World X-axis aligned grid"),
+    ('Y', "Y", "World Y-axis aligned grid"),
+    ('Z', "Z", "World Z-axis aligned grid"),
 ]
 
 
@@ -67,42 +81,41 @@ class HARDFLOW_PT_tools(Panel):
         if getattr(prefs, "show_quickstart", False):
             self._draw_quickstart(layout, prefs)
 
-        # Contextual hint: the draw / edit operators poll on an active mesh, so
-        # Blender already greys their buttons out -- this says WHY (Build tools
-        # below still work, so scope the wording to Boolean/Edit).
+        # Only what works here and now: Edit Mode draws into the mesh itself, so
+        # it has no live cuts, presets or object booleans.
+        editing = context.mode == 'EDIT_MESH'
         obj = context.active_object
-        if obj is None or obj.type != 'MESH':
-            layout.label(text="Boolean & Edit need an active mesh", icon='INFO')
+        has_mesh = obj is not None and obj.type == 'MESH'
+        if not has_mesh:
+            layout.label(text="No active mesh: shapes become new solids",
+                         icon='INFO')
 
-        # 1. Boolean -- the signature draw-to-cut workflow. Pick the operation
-        # once (it sticks on the scene), then click any shape to draw with it, so
-        # every mode x shape combo is one click.
         scene = context.scene
         mode = getattr(scene, "hardflow_draw_mode", 'CUT')
         col = layout.column(align=True)
-        col.label(text="Boolean Draw", icon='MOD_BOOLEAN')
         if hasattr(scene, "hardflow_draw_mode"):
-            col.prop(scene, "hardflow_draw_mode", text="Mode")
-        # Hero launch button: the current mode with the default Box shape.
-        hero = col.row(align=True)
-        hero.scale_y = 1.5
-        op = hero.operator("mesh.hardflow_draw",
-                           text="Draw  (%s)" % mode.title(), icon='GREASEPENCIL')
-        op.mode = mode
-        op.shape = 'BOX'
-        # Shape launchers -- each draws with the CURRENT mode (compact icon grid).
-        col.label(text="Shape")
-        grid = col.grid_flow(row_major=True, columns=3, align=True)
+            col.prop(scene, "hardflow_draw_mode", text="")
+        if not editing:
+            widgets.live_toggle(col, context)
+        # One click on a shape starts drawing it with the operation above.
+        col.separator()
+        grid = col.grid_flow(row_major=True, columns=2, align=True,
+                             even_columns=True)
+        grid.scale_y = 1.2
         for shp, label, icon in DRAW_SHAPE_ITEMS:
             o = grid.operator("mesh.hardflow_draw", text=label, icon=icon)
             o.mode = mode
             o.shape = shp
+        if editing:
+            return
         col.separator()
-        col.operator("object.hardflow_boolean", text="Boolean (Selected)",
-                     icon='MOD_BOOLEAN')
-        col.operator("object.hardflow_apply_cutters", text="Apply Cutters",
-                     icon='CHECKMARK')
-        self._draw_health(context, col)
+        col.menu("HARDFLOW_MT_cut_presets", icon='PRESET')
+        meshes = [o for o in context.selected_objects if o.type == 'MESH']
+        if len(meshes) >= 2:
+            col.operator("object.hardflow_boolean", text="Boolean (Selected)",
+                         icon='MOD_BOOLEAN')
+        if has_mesh:
+            self._draw_health(context, col)
 
     # Recomputing mesh health rebuilds a bmesh on every panel redraw; skip it on
     # heavy meshes so the sidebar stays responsive (mirrors the geo-snap cap).
@@ -134,15 +147,51 @@ class HARDFLOW_PT_tools(Panel):
         header.prop(prefs, "show_quickstart", text="", icon='X', emboss=False)
         col = box.column(align=True)
         col.label(text="1.  Select a mesh (Object Mode)")
-        col.label(text="2.  Ctrl+Shift+D — draw a shape to cut it")
-        col.label(text="3.  Tab cycles Cut / Slice / Make mid-draw")
+        col.label(text="2.  Click a shape below and draw it on the mesh")
+        col.label(text="3.  Move the mouse for the depth, click to cut")
         col.label(text="Many cuts? Toolbar (T) ▸ Hardflow Draw Cut stays on",
                   icon='TOOL_SETTINGS')
-        row = box.row(align=True)
-        row.operator("mesh.hardflow_draw", text="Cut Now",
-                     icon='MOD_BOOLEAN').mode = 'CUT'
-        row.operator("wm.call_menu_pie", text="Pie (Alt+Q)",
+        box.operator("wm.call_menu_pie", text="Pie (Alt+Q)",
                      icon='COLLAPSEMENU').name = "HARDFLOW_MT_pie"
+
+
+class HARDFLOW_PT_cuts(Panel):
+    """The active object's live cuts, with their values right where the shape
+    buttons are -- no need to find and select the hidden cutter."""
+    bl_label = "Cuts"
+    bl_idname = "HARDFLOW_PT_cuts"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Hardflow"
+    bl_parent_id = "HARDFLOW_PT_tools"
+
+    @classmethod
+    def poll(cls, context):
+        return (context.mode == 'OBJECT' and bool(cut_params.cuts_of(
+            cut_params.cut_target(context.active_object))))
+
+    def draw(self, context):
+        layout = self.layout
+        active = context.active_object
+        for mod, cutter in cut_params.cuts_of(cut_params.cut_target(active)):
+            p = cutter.hardflow_cut
+            parametric = cut_params.is_parametric(cutter)
+            open_ = parametric and (p.expanded or cutter == active)
+            box = layout.box()
+            row = box.row(align=True)
+            if parametric:
+                row.prop(p, "expanded", text="", emboss=False,
+                         icon='DISCLOSURE_TRI_DOWN' if open_
+                         else 'DISCLOSURE_TRI_RIGHT')
+            row.operator("object.hardflow_select_cutter", text=cutter.name,
+                         emboss=False).name = cutter.name
+            row.prop(mod, "show_viewport", text="", emboss=False)
+            row.operator("object.hardflow_remove_cutter", text="", icon='X',
+                         emboss=False).name = cutter.name
+            if open_:
+                widgets.cut_values(box.column(), cutter)
+        layout.operator("object.hardflow_apply_cutters", text="Apply Cutters",
+                        icon='CHECKMARK')
 
 
 class HARDFLOW_PT_build(Panel):
@@ -218,7 +267,16 @@ class HARDFLOW_PT_edit(Panel):
         row.operator("mesh.hardflow_push_pull", text="Push/Pull",
                      icon='EMPTY_SINGLE_ARROW')
         row.operator("mesh.hardflow_offset", text="Offset", icon='MOD_SOLIDIFY')
-        # Object-Mode edge tools (no Edit Mode needed).
+        if context.mode == 'EDIT_MESH':
+            row = col.row(align=True)
+            row.operator("mesh.hardflow_panel_line", text="Panel Line",
+                         icon='MOD_SCREW')
+            row.operator("mesh.hardflow_extract_cutter", text="Extract Cutter",
+                         icon='MOD_BOOLEAN')
+            col.operator("mesh.hardflow_edge_weight", text="Edge Weight",
+                         icon='MOD_BEVEL')
+            return
+        # Edge tools that need no Edit Mode.
         row = col.row(align=True)
         row.operator("mesh.hardflow_edge_bevel", text="Edge Bevel",
                      icon='MOD_BEVEL')
@@ -242,12 +300,6 @@ class HARDFLOW_PT_edit(Panel):
                      icon='NODE_MATERIAL')
         row.operator("object.hardflow_sort_modifiers", text="Sort Stack",
                      icon='SORTSIZE')
-        # Edit-Mode edge-flow tools: panel lines + reusable cutters.
-        row = col.row(align=True)
-        row.operator("mesh.hardflow_panel_line", text="Panel Line",
-                     icon='MOD_SCREW')
-        row.operator("mesh.hardflow_extract_cutter", text="Extract Cutter",
-                     icon='MOD_BOOLEAN')
 
 
 class HARDFLOW_PT_curves(Panel):
@@ -259,12 +311,21 @@ class HARDFLOW_PT_curves(Panel):
     bl_parent_id = "HARDFLOW_PT_tools"
     bl_options = {'DEFAULT_CLOSED'}
 
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT'     # every tool here adds an object
+
     def draw(self, context):
         layout = self.layout
         row = layout.row(align=True)
         row.operator("mesh.hardflow_pipe", text="Pipe", icon='MOD_SCREW')
         row.operator("mesh.hardflow_cable", text="Cable", icon='FORCE_CURVE')
         row.operator("mesh.hardflow_sweep", text="Sweep", icon='MOD_SIMPLEDEFORM')
+        row = layout.row(align=True)
+        row.operator("object.hardflow_surface", text="Surface",
+                     icon='SURFACE_DATA').method = 'AUTO'
+        row.operator("object.hardflow_surface", text="Two Rails",
+                     icon='SURFACE_NCURVE').method = 'RAILS'
         scene = context.scene
         if hasattr(scene, "hardflow_profile_object"):
             col = layout.column(align=True)
@@ -326,42 +387,17 @@ class HARDFLOW_PT_help(Panel):
         col = box.column(align=True)
         self._kv(col, "Alt+Q", "Pie menu")
         self._kv(col, "Ctrl+Shift+D", "Draw / Cut")
-        self._kv(col, "Ctrl+Shift+X", "HardFlow Mode")
+        self._kv(col, "Ctrl+Shift+X", "Knife a polygon")
         self._kv(col, "Alt+X", "Mirror (view axis, visible half)")
+        self._kv(col, "F1", "All keys of the running tool")
 
-        # Keep this list in step with README.md's "Drawing shortcuts" table and
-        # with HARDFLOW_OT_draw._modal -- a stale cheat-sheet is worse than none.
-        box = layout.box()
-        box.label(text="While drawing", icon='MOD_BOOLEAN')
-        col = box.column(align=True)
-        self._kv(col, "LMB drag", "Draw the shape in one gesture")
-        self._kv(col, "LMB click x2", "Corner, then corner (also works)")
-        self._kv(col, "Tab", "Cut / Slice / Make / …")
-        self._kv(col, "Q W E R T Y U I", "Shape (…I = Vent)")
-        self._kv(col, "type number", "Exact size (0-9 and .)")
-        self._kv(col, "[  ]", "Sides / arc sweep / slats")
-        self._kv(col, "< >", "Drawing plane")
-        self._kv(col, "Shift+< >", "Rotate the grid")
-        self._kv(col, "X · V", "Grid · vertex snap")
-        self._kv(col, "Ctrl (held)", "Force grid snap")
-        self._kv(col, "Shift (held)", "Lock to angle steps")
-        self._kv(col, "J", "Live boolean preview")
-        self._kv(col, "N", "Non-destructive")
-
-        box = layout.box()
-        box.label(text="Shape it mid-draw", icon='MOD_ARRAY')
-        col = box.column(align=True)
-        self._kv(col, "- =", "Inset / extract the loop")
-        self._kv(col, ", .", "Rotate in plane")
-        self._kv(col, "A · D", "Array count · axis (incl. radial)")
-        self._kv(col, "M", "Mirror across an axis")
-        self._kv(col, "B · C", "Bevel on cut · bevelled cutter")
-        self._kv(col, "H", "Set / move the grid origin")
-        self._kv(col, "O", "Project / Fixed extrude")
-        self._kv(col, "G", "Stamp the previous shape")
-        self._kv(col, "PgUp / PgDn", "Cutter depth (Shift = fine)")
-        self._kv(col, "Ctrl+Wheel", "Grid density")
-        self._kv(col, "Ctrl+S", "Save these settings as defaults")
+        # The same table the viewport shows on F1.
+        for title, icon, rows in keys.DRAW_KEYS:
+            box = layout.box()
+            box.label(text=title, icon=icon)
+            col = box.column(align=True)
+            for key, desc in rows:
+                self._kv(col, key, desc)
 
         box = layout.box()
         box.label(text="Direct modeling", icon='TOOL_SETTINGS')
@@ -542,7 +578,7 @@ class HARDFLOW_PT_snap(Panel):
         box = layout.box()
         box.label(text="Boolean", icon='MOD_BOOLEAN')
         col = box.column(align=True)
-        col.prop(prefs, "non_destructive")
+        col.prop(prefs, "depth_by_mouse")
         col.prop(prefs, "multi_object")
         col.prop(prefs, "cleanup_after_cut")
         box.prop(prefs, "default_solver", text="Solver")
@@ -668,7 +704,7 @@ class HARDFLOW_PT_cutters(Panel):
         coll = bpy.data.collections.get(boolean.CUTTER_COLLECTION)
         if coll is None or not coll.objects:
             layout.label(text="No stashed cutters", icon='INFO')
-            layout.label(text="(Cut with non-destructive 'N')")
+            layout.label(text="Set cuts to Live to keep them editable")
             return
 
         layout.prop(coll, "hide_viewport", text="Hide collection",
@@ -702,6 +738,13 @@ def register():
         name="Draw Mode", description="Boolean operation the Draw tool performs; "
         "pick it once here, then click any shape to draw with it",
         items=DRAW_MODE_ITEMS, default='CUT')
+    bpy.types.Scene.hardflow_draw_shape = EnumProperty(
+        name="Draw Shape", description="Shape the toolbar's Draw tool starts with",
+        items=[(i, label, "", icon, n) for n, (i, label, icon)
+               in enumerate(DRAW_SHAPE_ITEMS)], default='BOX')
+    bpy.types.Scene.hardflow_draw_plane = EnumProperty(
+        name="Draw Plane", description="Plane the toolbar's Draw tool draws on",
+        items=DRAW_PLANE_ITEMS, default='AUTO')
     bpy.types.Scene.hardflow_profile_object = PointerProperty(
         type=bpy.types.Object, name="Profile Object",
         description="CUSTOM cross-section for Pipe/Sweep: a flat mesh outline "
@@ -717,7 +760,8 @@ def register():
 
 
 def unregister():
-    for prop in ("hardflow_draw_mode", "hardflow_profile_object",
+    for prop in ("hardflow_draw_mode", "hardflow_draw_shape",
+                 "hardflow_draw_plane", "hardflow_profile_object",
                  "hardflow_detail_object"):
         if hasattr(bpy.types.Scene, prop):
             delattr(bpy.types.Scene, prop)

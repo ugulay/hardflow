@@ -23,14 +23,19 @@ class Geo:
     verts : list[Vector]               -- world vertex positions
     mids  : list[Vector]               -- world edge midpoints
     edges : list[(Vector, Vector)]     -- world edge endpoint pairs
+    edge_verts : list[(int, int)]      -- the same edges as indices into verts
+    screen : (view key, projection)    -- cache owned by _screen_geo
     enabled : bool                     -- False when the scene is too dense
     """
 
-    __slots__ = ("verts", "mids", "edges", "enabled")
+    __slots__ = ("verts", "mids", "edges", "edge_verts", "screen",
+                 "enabled")
 
     def __init__(self):
         self.verts = []
         self.mids = []
+        self.edge_verts = []
+        self.screen = None
         self.edges = []
         self.enabled = False
 
@@ -81,10 +86,12 @@ def collect_geo(context, target='ACTIVE', max_verts=GEO_MAX_VERTS):
     geo.enabled = True
     for obj in objects:
         wverts, edges = _obj_world_geo(obj)
+        base = len(geo.verts)
         geo.verts.extend(wverts)
         for i, j in edges:
             a, b = wverts[i], wverts[j]
             geo.edges.append((a, b))
+            geo.edge_verts.append((base + i, base + j))
             geo.mids.append((a + b) * 0.5)
     return geo
 
@@ -95,6 +102,19 @@ def _to_screen(region, rv3d, world_pts):
         s = raycast.world_to_screen(region, rv3d, w)
         out.append((s[0], s[1]) if s is not None else None)
     return out
+
+
+def _screen_geo(region, rv3d, geo):
+    """The snap geometry projected to this view: (verts, midpoints, edge
+    segments). Kept until the view changes, so moving the mouse over a still
+    view projects nothing."""
+    key = (region.width, region.height,
+           tuple(c for row in rv3d.perspective_matrix for c in row))
+    if geo.screen is None or geo.screen[0] != key:
+        verts = _to_screen(region, rv3d, geo.verts)
+        geo.screen = (key, (verts, _to_screen(region, rv3d, geo.mids),
+                            [(verts[i], verts[j]) for i, j in geo.edge_verts]))
+    return geo.screen[1]
 
 
 def _segment_t(point, a, b):
@@ -117,14 +137,7 @@ def geo_snap_3d(region, rv3d, coord, geo, threshold_px):
     if geo is None or not geo.enabled:
         return None
 
-    vscr = _to_screen(region, rv3d, geo.verts)
-    mscr = _to_screen(region, rv3d, geo.mids)
-    segs = []
-    for (a3, b3) in geo.edges:
-        a2 = raycast.world_to_screen(region, rv3d, a3)
-        b2 = raycast.world_to_screen(region, rv3d, b3)
-        segs.append((None if a2 is None else (a2[0], a2[1]),
-                     None if b2 is None else (b2[0], b2[1])))
+    vscr, mscr, segs = _screen_geo(region, rv3d, geo)
 
     best = snap.resolve_snap([
         ('VERT', snap.nearest_point(coord, vscr, threshold_px)),
@@ -172,15 +185,18 @@ def grid_snap_3d(point, size, enabled):
 
 # --- surface drape (pipe routing) ---------------------------------------
 
-def nearest_surface_point(context, world_co, target='VISIBLE'):
+def nearest_surface_point(context, world_co, target='VISIBLE', ignore=()):
     """Closest point on the candidate meshes to `world_co`, as (location,
     normal) in world space (the surface evaluated with modifiers), or None when
     there is no mesh. Uses Object.closest_point_on_mesh, so -- unlike a raycast
     -- it needs no ray direction and always finds the nearest surface, which is
-    what lets a draped pipe wrap around an edge it crosses in mid-air."""
+    what lets a draped pipe wrap around an edge it crosses in mid-air. `ignore`
+    skips objects -- a tool's own live preview must never attract itself."""
     depsgraph = context.evaluated_depsgraph_get()
     best = None
     for obj in _mesh_objects(context, target):
+        if obj in ignore:
+            continue
         eval_obj = obj.evaluated_get(depsgraph)
         mw = eval_obj.matrix_world
         local = mw.inverted_safe() @ Vector(world_co)
@@ -197,7 +213,8 @@ def nearest_surface_point(context, world_co, target='VISIBLE'):
     return best[1], best[2]
 
 
-def drape_path(context, points, segments=8, lift=0.0, target='VISIBLE'):
+def drape_path(context, points, segments=8, lift=0.0, target='VISIBLE',
+               ignore=()):
     """Drape a poly-line over the model surface: every span between consecutive
     `points` is sub-divided into `segments` steps and each sample (anchors
     included) is snapped onto the nearest surface, then lifted `lift` metres
@@ -211,7 +228,7 @@ def drape_path(context, points, segments=8, lift=0.0, target='VISIBLE'):
     segments = max(1, int(segments))
 
     def place(world_co):
-        near = nearest_surface_point(context, world_co, target)
+        near = nearest_surface_point(context, world_co, target, ignore)
         if near is None:
             return Vector(world_co) + Vector((0.0, 0.0, lift))
         loc, nrm = near

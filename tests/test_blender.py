@@ -11,6 +11,7 @@
 import math
 import os
 import sys
+import types
 
 import bpy
 from mathutils import Vector
@@ -1821,15 +1822,18 @@ def test_edit_inset_and_add_face_and_knife():
     bpy.ops.object.mode_set(mode='OBJECT')
     assert ok and len(cube.data.polygons) == pf + 1
 
-    # knife score the selected face
-    _edit_select_faces(cube, [0])
-    ef = len(cube.data.edges)
-    n = geometry.edit_knife_polygon(
-        cube, [Vector((-0.5, -0.5, 1)), Vector((0.5, -0.5, 1)),
-               Vector((0.5, 0.5, 1)), Vector((-0.5, 0.5, 1))],
-        Vector((0, 0, 1)))
-    bpy.ops.object.mode_set(mode='OBJECT')
-    assert n >= 1 and len(cube.data.edges) >= ef
+    # knife score the selected top face; with only a side face selected the same
+    # footprint is beside it and must leave the mesh alone
+    square = [Vector((-0.5, -0.5, 1)), Vector((0.5, -0.5, 1)),
+              Vector((0.5, 0.5, 1)), Vector((-0.5, 0.5, 1))]
+    for axis, hit in ((0, False), (2, True)):
+        face = next(p.index for p in cube.data.polygons
+                    if p.normal[axis] > 0.99 and abs(p.center[axis] - 1.0) < 1e-6)
+        _edit_select_faces(cube, [face])
+        ef = len(cube.data.edges)
+        n = geometry.edit_knife_polygon(cube, square, Vector((0, 0, 1)))
+        bpy.ops.object.mode_set(mode='OBJECT')
+        assert (n == 4) is hit and (len(cube.data.edges) > ef) is hit, (axis, n)
 
 
 def test_edit_add_face_welds_to_existing():
@@ -2175,96 +2179,6 @@ def _mesh_volume(obj):
     return v
 
 
-def _mode_stub(world_points, depth=1.0, plane_z=1.0):
-    """A bare _HardflowModeModal (it is a plain mixin, not an Operator) primed with
-    just the state the boolean verbs read, so _build_boolean can be driven headless
-    without a live modal/viewport. Footprint drawn on the +Z face, normal +Z."""
-    from hardflow.operators.hardflow_mode import _HardflowModeModal
-    from hardflow.core import command
-    stub = _HardflowModeModal.__new__(_HardflowModeModal)
-    stub._basis = (Vector((0, 0, plane_z)), Vector((1, 0, 0)),
-                   Vector((0, 1, 0)), Vector((0, 0, 1)))
-    stub.world_points = list(world_points)
-    stub.depth = depth
-    stub.verb = "Test"
-    stub._commands = command.CommandManager()
-    stub._mesh_cmds = []
-    return stub
-
-
-def _square_footprint(half=0.5, z=1.0):
-    return [Vector((-half, -half, z)), Vector((half, -half, z)),
-            Vector((half, half, z)), Vector((-half, half, z))]
-
-
-def _run_mode_boolean(verb, target, footprint=None, depth=1.0):
-    hardflow.register()
-    try:
-        bpy.context.view_layer.objects.active = target
-        stub = _mode_stub(footprint or _square_footprint(), depth=depth)
-        msg = stub._build_boolean(bpy.context, verb)
-        stub._commands.clear()
-        for c in stub._mesh_cmds:
-            c.free()
-        return msg
-    finally:
-        hardflow.unregister()
-
-
-def test_hardflow_mode_cut_removes_volume():
-    # CUT: a 1x1 notch pierced through a size-2 cube -> volume drops below 8.
-    _reset()
-    target = _add_cube("T", size=2.0)
-    assert abs(_mesh_volume(target) - 8.0) < 1e-4
-    msg = _run_mode_boolean('CUT', target)
-    assert "applied" in msg, msg
-    assert _mesh_volume(target) < 7.9, _mesh_volume(target)
-
-
-def test_hardflow_mode_add_grows_volume():
-    # ADD: a 1x1 boss of depth 1 standing on the +Z face -> volume ~ 8 + 1.
-    _reset()
-    target = _add_cube("T", size=2.0)
-    _run_mode_boolean('ADD', target, depth=1.0)
-    assert _mesh_volume(target) > 8.5, _mesh_volume(target)
-
-
-def test_hardflow_mode_intersect_keeps_overlap():
-    # INTERSECT: cube ∩ (1x1 column) = a 1x1x2 bar -> volume ~ 2.
-    _reset()
-    target = _add_cube("T", size=2.0)
-    _run_mode_boolean('INTERSECT', target)
-    assert abs(_mesh_volume(target) - 2.0) < 0.2, _mesh_volume(target)
-
-
-def test_hardflow_mode_slice_splits_into_two():
-    # SLICE: target keeps the difference (~6), a 'T_slice' holds the intersect (~2).
-    _reset()
-    target = _add_cube("T", size=2.0)
-    _run_mode_boolean('SLICE', target)
-    other = bpy.data.objects.get("T_slice")
-    assert other is not None
-    assert abs(_mesh_volume(target) - 6.0) < 0.3, _mesh_volume(target)
-    assert abs(_mesh_volume(other) - 2.0) < 0.3, _mesh_volume(other)
-
-
-def test_hardflow_mode_knife_scores_along_plane_normal():
-    # v1.17: Knife sweeps the score along the CONSTRUCTION-PLANE normal (not the
-    # camera view), so a footprint on the +Z face scores straight into the top
-    # face. Now viewport-free (reads self._basis), so it runs headless.
-    _reset()
-    target = _add_cube("K", size=2.0)
-    bpy.context.view_layer.objects.active = target
-    v0 = len(target.data.vertices)
-    stub = _mode_stub(_square_footprint())      # basis normal = +Z
-    msg = stub._build_knife(bpy.context)
-    stub._commands.clear()
-    for c in stub._mesh_cmds:
-        c.free()
-    assert "knifed" in msg, msg
-    assert len(target.data.vertices) > v0       # the score cut new geometry in
-
-
 def test_conform_trim_decal():
     _reset()
     target = _add_cube("Target", size=2.0)
@@ -2402,7 +2316,7 @@ def test_translations_catalog_and_register():
     assert cat, "empty tr_TR catalog"
     for key, val in cat.items():
         assert isinstance(key, tuple) and len(key) == 2, key      # (context, src)
-        assert key[0] == "*", key
+        assert key[0] in {"*", "Operator"}, key
         assert isinstance(val, str) and val, (key, val)
     assert cat[("*", "Cut")] == "Kes"
     assert cat[("*", "Push/Pull")] == "İt/Çek"
@@ -2577,9 +2491,10 @@ def test_new_operators_registered():
                      "hardflow_export_asset"):
             assert hasattr(bpy.ops.object, name), "missing operator: %s" % name
         assert hasattr(bpy.ops.mesh, "hardflow_edge_weight")
-        # HardFlow Mode shadowing verbs (Knife + Extrude) register on the shell.
-        assert hasattr(bpy.ops.mesh, "hardflow_mode_knife")
-        assert hasattr(bpy.ops.mesh, "hardflow_mode_extrude")
+        # HardFlow Mode is part of the Draw tool now.
+        registered = dir(bpy.ops.mesh)
+        assert "hardflow_draw" in registered
+        assert "hardflow_mode_cut" not in registered
     finally:
         hardflow.unregister()
 
@@ -2956,7 +2871,7 @@ def test_draw_placement_journal():
     # Backspace (undo) pops them together and a reset (clear) drops the journal.
     # Driven on a stand-in self -- the modal shell needs a viewport, but
     # _record_placement only touches the two lists + the manager, so it runs
-    # headless (mirrors test_facetool_begin_edit_lifecycle / mode_shell tests).
+    # headless (mirrors test_facetool_begin_edit_lifecycle).
     import types
     from hardflow.operators import draw_cut
     from hardflow.core import command
@@ -2978,24 +2893,16 @@ def test_draw_placement_journal():
 
 
 def test_surface_basis_shared_helper():
-    # draw_cut and the HardFlow Mode shell now share ONE surface / view plane
-    # basis (raycast.surface_basis_at / raycast.view_basis) instead of each
-    # inlining the ray_cast_surface_ex -> face_edge_tangent -> basis_from_normal
-    # chain. The end-to-end call needs a real viewport (region/rv3d), so guard the
-    # extraction structurally: the shared helpers exist and neither operator
-    # re-inlines the raycast (mirrors the other adoption-structure guards).
+    # The surface / view plane basis lives in core/raycast. The end-to-end call
+    # needs a viewport, so check that the Draw tool delegates to it.
     import inspect
     from hardflow.core import raycast
-    from hardflow.operators import draw_cut, hardflow_mode as hm
+    from hardflow.operators import draw_cut
     assert callable(raycast.surface_basis_at) and callable(raycast.view_basis)
-    for meth in (draw_cut.HARDFLOW_OT_draw._surface_basis_at,
-                 hm._HardflowModeModal._surface_basis_at):
-        src = inspect.getsource(meth)
-        assert "surface_basis_at" in src            # delegates to the shared helper
-        assert "ray_cast_surface_ex" not in src     # no longer re-inlined
-    for meth in (draw_cut.HARDFLOW_OT_draw._view_basis,
-                 hm._HardflowModeModal._view_basis):
-        assert "view_basis" in inspect.getsource(meth)
+    cls = draw_cut.HARDFLOW_OT_draw
+    src = inspect.getsource(cls._surface_basis_at)
+    assert "surface_basis_at" in src and "ray_cast_surface_ex" not in src
+    assert "view_basis" in inspect.getsource(cls._view_basis)
 
 
 def test_facetool_command_adoption_structure():
@@ -3041,38 +2948,6 @@ def test_facetool_begin_edit_lifecycle():
     s._commands.undo_all()                           # cancel -> restore snapshot
     assert len(ob.data.vertices) == before
     s._edit.free()
-
-
-def test_mode_shell_verb_and_plane_cycle():
-    # HardFlow Mode shell: SURFACE promoted onto the plane cycle, and Tab cycles
-    # the active verb (Knife <-> Extrude) in-session. Both are plain list walks;
-    # call them unbound on a stand-in `self` (an Operator subclass can't be
-    # __new__'d without a live invocation) so they check without a viewport.
-    import types
-    from hardflow.operators import hardflow_mode as hm
-    assert "SURFACE" in hm._PLANES
-    assert hm._VERBS == ("KNIFE", "EXTRUDE", "CUT", "ADD", "SLICE", "INTERSECT")
-    assert hm._BOOL_OPS == {"CUT": "DIFFERENCE", "ADD": "UNION",
-                            "INTERSECT": "INTERSECT"}
-    assert hm.HARDFLOW_OT_mode_knife._START_VERB == "KNIFE"
-    assert hm.HARDFLOW_OT_mode_extrude._START_VERB == "EXTRUDE"
-    assert hm.HARDFLOW_OT_mode_cut._START_VERB == "CUT"
-    shell = hm._HardflowModeModal
-    fake = types.SimpleNamespace(_active_verb="KNIFE", verb="Knife", _plane="VIEW")
-    shell._cycle_verb(fake)
-    assert fake._active_verb == "EXTRUDE" and fake.verb == "Extrude"
-    shell._cycle_verb(fake)
-    assert fake._active_verb == "CUT" and fake.verb == "Cut"     # ... on to booleans
-    # from the last verb, Tab wraps back to Knife
-    fake._active_verb = hm._VERBS[-1]
-    shell._cycle_verb(fake)
-    assert fake._active_verb == "KNIFE" and fake.verb == "Knife"
-    # Plane cycle steps VIEW -> SURFACE -> ... and wraps.
-    shell._cycle_plane(fake, 1)
-    assert fake._plane == "SURFACE"
-    fake._plane = "VIEW"
-    shell._cycle_plane(fake, -1)
-    assert fake._plane == hm._PLANES[-1]
 
 
 def test_draw_cut_apply_destructive_atomic_chain():
@@ -3697,7 +3572,7 @@ def test_mirror_axis_and_half_resolve_without_a_viewport():
     # deterministically instead of raising.
     _reset()
     from hardflow.operators import mirror as mop
-    assert mop.view_direction(bpy.context) is None
+    assert mop.view_vectors(bpy.context) is None
     assert mop.resolve_axis(bpy.context, 'VIEW') == 'X'
     assert mop.resolve_axis(bpy.context, 'Z') == 'Z'
     assert mop.resolve_keep_positive(bpy.context, 'X') is True
@@ -4286,7 +4161,7 @@ def test_offset_gizmo_shape_and_slots():
     # a missing __slots__ entry raises AttributeError only at drag time.
     from hardflow.gizmos import custom
     cls = custom.HARDFLOW_GT_drag_inset
-    for slot in ("_obj", "_axis_co", "_plane_dir", "_base", "_thickness",
+    for slot in ("_obj", "_axis_co", "_plane_no", "_base", "_thickness",
                  "_d0", "_snap", "_dragging", "custom_shape"):
         assert slot in cls.__slots__, slot
     # It draws the pure ring, not the arrow (that one means "extrude").
@@ -4875,6 +4750,439 @@ def test_bake_reuses_its_image_and_restores_settings():
         assert settings.use_selected_to_active is False
         assert settings.use_cage is False
         assert settings.cage_object is None
+    finally:
+        hardflow.unregister()
+
+
+# --- Audit regressions, parametric cuts, surfaces ------------------------
+
+def _zspan(mesh):
+    zs = [v.co.z for v in mesh.vertices]
+    return min(zs), max(zs)
+
+
+def _open_edges(mesh):
+    import bmesh
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    n = sum(1 for e in bm.edges if not e.is_manifold)
+    bm.free()
+    return n
+
+
+def test_flush_keeps_edits_made_since_entering_edit_mode():
+    import bmesh
+    _reset()
+    cube = _add_cube("Flush", size=2.0)
+    _edit_select_faces(cube, [0])
+    bm = bmesh.from_edit_mesh(cube.data)
+    bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=1, use_grid_fill=True)
+    bmesh.update_edit_mesh(cube.data)
+    count = len(bm.faces)
+    geometry.flush_edit_mesh(cube)
+    base = geometry.snapshot_mesh(cube, "flush_base")
+    geometry.restore_edit_mesh(cube, base)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    assert len(cube.data.polygons) == count, "earlier Edit Mode work was lost"
+    geometry.free_mesh(base)
+
+
+def test_edit_inset_leaves_the_inner_face_selected():
+    _reset()
+    cube = _add_cube("InsetSel", size=2.0)
+    _edit_select_faces(cube, [0])
+    assert geometry.edit_inset_faces(cube, 0.3)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    assert sum(1 for p in cube.data.polygons if p.select) == 1
+
+
+def test_edit_add_face_only_welds_the_new_face():
+    import bmesh
+    _reset()
+    cube = _add_cube("Weld", size=2.0)
+    bpy.context.view_layer.objects.active = cube
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(cube.data)
+    bm.verts.new((9, 9, 9))
+    bm.verts.new((9, 9, 9.00005))              # a deliberate near-duplicate
+    bmesh.update_edit_mesh(cube.data)
+    before = len(bm.verts)
+    # shares one edge with the cube's top: two of its four corners weld
+    assert geometry.edit_add_face(cube, [Vector((1, -1, 1)), Vector((1, 1, 1)),
+                                         Vector((2, 1, 1)), Vector((2, -1, 1))])
+    after = len(bmesh.from_edit_mesh(cube.data).verts)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    assert after == before + 2, (before, after)
+
+
+def test_extruding_a_lone_face_gives_a_closed_box():
+    _reset()
+    plane = _link_mesh("Lone", [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)],
+                       [(0, 1, 2, 3)])
+    assert geometry.extrude_faces(plane, [0], Vector((0, 0, 1)))
+    assert len(plane.data.polygons) == 6 and _open_edges(plane.data) == 0
+
+
+def test_knife_off_the_mesh_leaves_it_alone():
+    _reset()
+    cube = _add_cube("KnifeMiss", size=2.0)
+    edges = len(cube.data.edges)
+    assert geometry.knife_polygon(
+        cube, [Vector((5, 5, 1)), Vector((6, 5, 1)), Vector((6, 6, 1))],
+        Vector((0, 0, 1))) == 0
+    assert len(cube.data.edges) == edges
+
+
+def test_swept_section_keeps_its_width_round_a_corner():
+    # Long leg into a short one: the joint must lie on the corner's bisector and
+    # reach the outer / inner offset lines, at 0.1 from both centre lines.
+    me = geometry.build_pipe_mesh([(0, 0, 0), (10, 0, 0), (10, 1, 0)],
+                                  geometry.profile_points('SQUARE', 0.1))
+    joint = {(round(v.co.x, 4), round(v.co.y, 4)) for v in me.vertices[4:8]}
+    assert joint == {(9.9, 0.1), (10.1, -0.1)}, joint
+
+
+def test_nearest_face_uses_the_surface_not_the_centre():
+    # A big quad beside a sliver: near the shared edge, but on the big one.
+    _reset()
+    ob = _link_mesh("Pick", [(0, 0, 0), (10, 0, 0), (10, 10, 0), (0, 10, 0),
+                             (10.5, 0, 0), (10.5, 10, 0)],
+                    [(0, 1, 2, 3), (1, 4, 5, 2)])
+    assert geometry.nearest_face_to_point(ob, Vector((9.8, 5, 0))) == 0
+    assert geometry.keeps_face_indices(ob)
+    ob.modifiers.new("b", 'BOOLEAN')
+    assert not geometry.keeps_face_indices(ob)
+
+
+def test_collections_are_linked_into_the_current_scene():
+    from hardflow.core import scene as hf_scene
+    _reset()
+    coll = hf_scene.ensure_collection(bpy.context, "HF_Test")
+    other = bpy.data.scenes.new("Second")
+    ctx = types.SimpleNamespace(scene=other)
+    assert hf_scene.ensure_collection(ctx, "HF_Test") == coll
+    hf_scene.ensure_collection(ctx, "HF_Test")          # and only once
+    assert [c.name for c in other.collection.children] == ["HF_Test"]
+
+
+def test_normal_source_sits_on_a_moved_target():
+    _reset()
+    target = _add_cube("Moved", size=2.0, location=(3, 4, 5))
+    bpy.context.view_layer.update()
+    src = boolean.capture_normal_source(bpy.context, target)
+    want = target.matrix_world @ src.matrix_parent_inverse @ src.matrix_basis
+    assert (want.translation - Vector((3, 4, 5))).length < 1e-6
+
+
+def test_boolean_leaves_a_linked_duplicate_alone():
+    _reset()
+    a = _add_cube("SharedA", size=2.0)
+    b = bpy.data.objects.new("SharedB", a.data)
+    b.location = (10, 0, 0)
+    bpy.context.collection.objects.link(b)
+    cutter = _add_cube("SharedCut", size=1.0, location=(1, 1, 1))
+    ok, _solver, msg = boolean.robust_boolean(bpy.context, a, cutter,
+                                              'DIFFERENCE', 'EXACT')
+    assert ok, msg
+    assert a.data is not b.data and len(b.data.polygons) == 6
+
+
+def test_boolean_that_would_erase_the_object_is_refused():
+    _reset()
+    a = _add_cube("Small", size=1.0)
+    cutter = _add_cube("Huge", size=4.0)
+    ok, _solver, _msg = boolean.robust_boolean(bpy.context, a, cutter,
+                                               'DIFFERENCE', 'EXACT')
+    assert not ok
+    assert len(a.data.polygons) == 6 and not a.modifiers
+
+
+def test_failed_boolean_keeps_the_users_cutter():
+    hardflow.register()
+    try:
+        _reset()
+        small = _add_cube("Target", size=1.0)
+        huge = _add_cube("Cutter", size=4.0)
+        for o in (small, huge):
+            o.select_set(True)
+        bpy.context.view_layer.objects.active = huge
+        bpy.ops.object.hardflow_boolean(operation='SLICE')
+        assert "Cutter" in bpy.data.objects
+        assert len(small.data.polygons) == 6
+        assert len(bpy.data.objects) == 2, "an uncut slice half was left behind"
+    finally:
+        hardflow.unregister()
+
+
+def _cut_recipe(**over):
+    from hardflow.core import cutshape
+    r = dict(cutshape.DEFAULTS, shape='BOX', a=[0, 0], b=[2, 1],
+             outline=[[0, 0], [2, 0], [2, 1], [0, 1]],
+             basis=[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], depth=1.0)
+    r.update(over)
+    return r
+
+
+def test_cut_parameters_rebuild_the_cutter():
+    hardflow.register()
+    try:
+        _reset()
+        from hardflow.operators import cut_params
+        pair = []
+        for name in ("CutA", "CutB"):
+            me = geometry.build_cutter(_cut_recipe(), name=name)
+            ob = bpy.data.objects.new(name, me)
+            bpy.context.collection.objects.link(ob)
+            cut_params.attach(ob, _cut_recipe())
+            pair.append(ob)
+        a, b = pair
+        cut_params.pair(a, b)
+        a.hardflow_cut.width = 4.0
+        for ob in pair:                       # the Slice partner follows
+            xs = [v.co.x for v in ob.data.vertices]
+            assert abs(max(xs) - min(xs) - 4.0) < 1e-4, ob.name
+        a.hardflow_cut.corner_radius = 0.2
+        assert len(a.data.vertices) > 8
+        # a hand edit locks the values until the user asks for a rebuild
+        for v in a.data.vertices:
+            v.co.x += 1.0
+        assert cut_params.hand_edited(a)
+        verts = len(a.data.vertices)
+        a.hardflow_cut.corner_radius = 0.0
+        assert len(a.data.vertices) == verts
+        bpy.context.view_layer.objects.active = a
+        assert bpy.ops.object.hardflow_rebuild_cut() == {'FINISHED'}
+        assert len(a.data.vertices) == 8 and not cut_params.hand_edited(a)
+    finally:
+        hardflow.unregister()
+
+
+def test_one_sided_cutter_reaches_its_full_depth():
+    me = geometry.build_cutter(_cut_recipe(side=-1, depth=1.0), name="Deep")
+    lo, hi = _zspan(me)
+    assert max(abs(lo), abs(hi)) > 0.99 and min(abs(lo), abs(hi)) < 0.02
+
+
+def _poly_curve(name, points):
+    cu = bpy.data.curves.new(name, 'CURVE')
+    cu.dimensions = '3D'
+    sp = cu.splines.new('POLY')
+    sp.points.add(len(points) - 1)
+    for p, co in zip(sp.points, points):
+        p.co = (*co, 1.0)
+    ob = bpy.data.objects.new(name, cu)
+    bpy.context.collection.objects.link(ob)
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    return ob
+
+
+def test_surface_operator_loft_patch_and_rails():
+    hardflow.register()
+    try:
+        run = bpy.ops.object.hardflow_surface
+        _reset()
+        _poly_curve("s0", [(0, 0, 0), (1, 0, 0)])
+        _poly_curve("s1", [(0, 1, 1), (1, 1, 1)])
+        assert run(method='LOFT', spans=4, steps=3) == {'FINISHED'}
+        assert len(bpy.context.active_object.data.polygons) == 12
+
+        _reset()
+        _poly_curve("c0", [(0, 0, 0), (1, 0, 0)])
+        _poly_curve("c1", [(1, 0, 0), (1, 1, 0)])
+        _poly_curve("c2", [(1, 1, 0), (0, 1, 0)])
+        _poly_curve("c3", [(0, 1, 0), (0, 0, 0)])
+        assert run(spans=4, steps=4, thickness=0.1) == {'FINISHED'}
+        ob = bpy.context.active_object
+        assert len(ob.data.polygons) == 16 and ob.modifiers["HF_Thickness"]
+
+        _reset()
+        _poly_curve("r0", [(0, 0, 0), (0, 4, 0)])
+        _poly_curve("r1", [(1, 0, 0), (2, 4, 0)])
+        _poly_curve("profile", [(0, 0, 0), (0.5, 0, 0.5), (1, 0, 0)])
+        assert run(method='RAILS', spans=4, steps=5) == {'FINISHED'}
+        assert len(bpy.context.active_object.data.polygons) == 20
+    finally:
+        hardflow.unregister()
+
+
+def test_draw_cuts_go_inwards_and_solids_stand_out():
+    import types
+    from hardflow.operators import draw_cut
+    side = draw_cut.HARDFLOW_OT_draw._cut_side
+
+    def state(**over):
+        return types.SimpleNamespace(**dict(
+            depth=1.0, orientation='FIXED', plane='SURFACE', _surface_miss=False,
+            mode='CUT', _depth_side=0) | over)
+
+    assert side(state()) == -1
+    assert side(state(mode='JOIN')) == side(state(mode='MAKE')) == 1
+    assert side(state(depth=0.0)) == 0                      # pierce: both ways
+    assert side(state(orientation='PROJECT')) == 0
+    assert side(state(plane='Z', _depth_side=-1)) == -1     # follows the mouse
+    assert side(state(plane='Z', mode='JOIN')) == 1
+    assert side(state(plane='VIEW')) == 0
+
+
+def test_draw_tab_offers_only_what_can_be_done():
+    import types
+    from hardflow.operators import draw_cut
+    cls = draw_cut.HARDFLOW_OT_draw
+    _reset()
+
+    def order(frozen=None):
+        op = types.SimpleNamespace(
+            _frozen=frozen, _active_mesh=cls._active_mesh,
+            _FREE_MODES=cls._FREE_MODES, _VOLUME_MODES=cls._VOLUME_MODES)
+        return cls._mode_order(op, bpy.context)
+
+    bpy.context.view_layer.objects.active = None
+    assert set(order()) == {'JOIN', 'FACE'}
+    assert order(frozen={}) == ['JOIN']
+    bpy.context.view_layer.objects.active = _add_cube("T")
+    assert {'CUT', 'KNIFE', 'FACE'} <= set(order())
+    assert set(order(frozen={})) == set(cls._VOLUME_MODES)
+
+
+def test_draw_scene_settings_match_the_tool():
+    # The tool header writes these; every value must be one the operator takes.
+    _reset()
+    hardflow.register()
+    try:
+        scene, op = bpy.context.scene, bpy.ops.mesh.hardflow_draw.get_rna_type()
+
+        def ids(rna, name):
+            return {i.identifier for i in rna.properties[name].enum_items}
+        assert ids(scene.bl_rna, "hardflow_draw_shape") <= ids(op, "shape")
+        assert ids(scene.bl_rna, "hardflow_draw_mode") <= ids(op, "mode")
+        assert "SURFACE" in ids(scene.bl_rna, "hardflow_draw_plane")
+    finally:
+        hardflow.unregister()
+
+
+def _live_cut(target, name="HF_cut"):
+    from hardflow.operators import cut_params
+    cutter = bpy.data.objects.new(
+        name, geometry.build_cutter(_cut_recipe(), name=name))
+    bpy.context.collection.objects.link(cutter)
+    cut_params.attach(cutter, _cut_recipe())
+    boolean.add_boolean(target, cutter, 'DIFFERENCE', 'EXACT')
+    boolean.stash_cutter(bpy.context, cutter, target)
+    return cutter
+
+
+def test_cut_list_finds_and_removes_a_cut():
+    hardflow.register()
+    try:
+        _reset()
+        from hardflow.operators import cut_params
+        target = _add_cube("Target")
+        cutter = _live_cut(target)
+        assert [c for _m, c in cut_params.cuts_of(target)] == [cutter]
+        assert cut_params.cut_target(target) == target
+        assert cut_params.cut_target(cutter) == target
+        assert cut_params.cuts_of(None) == []
+        name = cutter.name
+        assert bpy.ops.object.hardflow_remove_cutter(name=name) == {'FINISHED'}
+        assert name not in bpy.data.objects
+        assert not target.modifiers, "the boolean outlived its cutter"
+    finally:
+        hardflow.unregister()
+
+
+def test_every_builtin_preset_builds_a_cutter():
+    hardflow.register()
+    try:
+        _reset()
+        from hardflow.core import presets as core
+        from hardflow.operators import presets
+        scene = bpy.context.scene
+        for pid, _label, _data in core.BUILTIN:
+            r = presets.recipe(bpy.context, pid)
+            r.update(basis=[(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1)],
+                     depth=r['depth'] or 0.01)
+            me = geometry.build_cutter(r, name=pid)
+            assert me is not None and len(me.polygons) >= 5, pid
+        assert presets.recipe(bpy.context, "nope") is None
+        # lengths are metres, whatever a Blender unit stands for
+        old = scene.unit_settings.scale_length
+        try:
+            scene.unit_settings.scale_length = 0.001
+            r = presets.recipe(bpy.context, 'M3')
+            assert abs(max(p[0] for p in r['outline']) - 1.7) < 0.02
+        finally:
+            scene.unit_settings.scale_length = old
+    finally:
+        hardflow.unregister()
+
+
+def test_user_preset_saves_and_removes():
+    import tempfile
+    hardflow.register()
+    from hardflow.operators import presets
+    real = presets._path
+    try:
+        _reset()
+        with tempfile.TemporaryDirectory() as folder:   # not the user's own file
+            presets._path = lambda create=False: os.path.join(folder, "p.json")
+            presets._cache.update(stamp=None, items={})
+            cutter = _live_cut(_add_cube("Target"))
+            run = bpy.ops.object
+            assert run.hardflow_save_cut_preset(
+                name="Mine", cutter=cutter.name) == {'FINISHED'}
+            assert list(presets.user_presets()) == ["Mine"]
+            assert presets.recipe(bpy.context, presets.USER + "Mine") is not None
+            assert run.hardflow_remove_cut_preset(name="Mine") == {'FINISHED'}
+            assert presets.user_presets() == {}
+    finally:
+        presets._path = real
+        presets._cache.update(stamp=None, items={})
+        hardflow.unregister()
+
+
+def test_typed_values_take_units_and_leave_shortcuts_alone():
+    import types
+    from hardflow.operators import edge_tool, face_tool
+    base = face_tool._FaceDragModal
+
+    def press(op, kind, char=""):
+        return base._edit_typed(op, types.SimpleNamespace(
+            type=kind, unicode=char, ctrl=False, alt=False, value='PRESS'))
+
+    def stand_in(cls):
+        got = []
+        op = types.SimpleNamespace(
+            typed="", allow_negative=True, _set_value=got.append,
+            _typed_is_length=cls._typed_is_length)
+        op._parse_typed = types.MethodType(base._parse_typed, op)
+        return op, got
+
+    _reset()
+    op, got = stand_in(base)
+    assert not press(op, 'C', 'c')          # nothing typed: C is still a shortcut
+    for kind, char in (('FIVE', '5'), ('M', 'm'), ('M', 'm')):
+        assert press(op, kind, char)
+    assert abs(got[-1] - 0.005) < 1e-9
+    assert not press(op, 'X', 'x')          # no unit goes on with an x
+
+    op, got = stand_in(edge_tool.HARDFLOW_OT_loop_cut)     # a count, not a length
+    assert press(op, 'FIVE', '5') and got[-1] == 5.0
+    assert not press(op, 'M', 'm')
+
+
+def test_default_shortcuts_resolve():
+    _reset()
+    hardflow.register()
+    try:
+        from hardflow import keymaps
+        if not keymaps.addon_keymaps:
+            return                          # no key configuration in this run
+        assert len(keymaps.addon_keymaps) == len(keymaps._OWNED)
+        km = keymaps.addon_keymaps[0][0]
+        found = {keymaps._find_user_kmi(km, idname, props).type
+                 for idname, props in keymaps._OWNED}
+        assert found == {'Q', 'D', 'X'}
     finally:
         hardflow.unregister()
 

@@ -1,7 +1,7 @@
 # Keymap registration + rebind UI for preferences.
 #
 # Defaults: pie menu = Alt+Q, direct cut = Ctrl+Shift+D,
-# HardFlow Mode = Ctrl+Shift+X, mirror = Alt+X.
+# polygon knife = Ctrl+Shift+X, mirror = Alt+X.
 # The user can change these from the standard Blender keymap editor in
 # Edit > Preferences > Add-ons > Hardflow; changes are written to the user
 # keyconfig and persist across sessions.
@@ -11,14 +11,13 @@ import rna_keymap_ui
 # (km, kmi) pairs -- populated in register, used in draw.
 addon_keymaps = []
 
-# Shortcuts owned by this addon (idname, properties.name or None).
-# properties_name is only for menu/pie calls; it distinguishes different
-# menus of the same idname.
+# Shortcuts owned by this addon: (idname, {property: value}). The properties tell
+# two shortcuts of the same operator apart.
 _OWNED = (
-    ('wm.call_menu_pie', 'HARDFLOW_MT_pie'),
-    ('mesh.hardflow_draw', None),
-    ('mesh.hardflow_mode_knife', None),
-    ('object.hardflow_mirror', None),
+    ('wm.call_menu_pie', {'name': 'HARDFLOW_MT_pie'}),
+    ('mesh.hardflow_draw', {'mode': 'CUT'}),
+    ('mesh.hardflow_draw', {'mode': 'KNIFE'}),
+    ('object.hardflow_mirror', {}),
 )
 
 
@@ -27,7 +26,7 @@ def register_keymaps():
     kc = wm.keyconfigs.addon
     if not kc:
         return
-    from .operators import draw_cut, hardflow_mode, mirror
+    from .operators import draw_cut, mirror
     from .ui import pie
 
     km = kc.keymaps.new(name='3D View', space_type='VIEW_3D')
@@ -42,11 +41,12 @@ def register_keymaps():
         draw_cut.HARDFLOW_OT_draw.bl_idname, 'D', 'PRESS', ctrl=True, shift=True)
     addon_keymaps.append((km, kmi))
 
-    # HardFlow Mode -> Ctrl+Shift+X. Enters on the Knife verb; Tab switches to
-    # Extrude in-session. (Not a default Blender 3D-View shortcut; rebindable.)
+    # Polygon knife -> Ctrl+Shift+X: the Draw tool, started with a polygon on
+    # the Knife operation; Tab goes on to the others.
     kmi = km.keymap_items.new(
-        hardflow_mode.HARDFLOW_OT_mode_knife.bl_idname, 'X', 'PRESS',
-        ctrl=True, shift=True)
+        draw_cut.HARDFLOW_OT_draw.bl_idname, 'X', 'PRESS', ctrl=True, shift=True)
+    kmi.properties.shape = 'POLY'
+    kmi.properties.mode = 'KNIFE'
     addon_keymaps.append((km, kmi))
 
     # Mirror -> Alt+X, the shortcut a HardOps user already has in their fingers.
@@ -66,16 +66,15 @@ def unregister_keymaps():
     addon_keymaps.clear()
 
 
-def _find_user_kmi(km, idname, properties_name):
+def _find_user_kmi(km, idname, props):
     """Find the relevant keymap item in the user keyconfig (rebinds are written
     here; the addon keyconfig is a read-only layer)."""
     for kmi in km.keymap_items:
         if kmi.idname != idname:
             continue
-        if properties_name is not None:
-            if getattr(kmi.properties, 'name', None) != properties_name:
-                continue
-        return kmi
+        if all(getattr(kmi.properties, key, None) == value
+               for key, value in props.items()):
+            return kmi
     return None
 
 
@@ -86,8 +85,8 @@ def draw_keymap_prefs(layout, context):
     if km is None:
         layout.label(text="Shortcuts could not load (no keyconfig)", icon='ERROR')
         return
-    for idname, properties_name in _OWNED:
-        kmi = _find_user_kmi(km, idname, properties_name)
+    for idname, props in _OWNED:
+        kmi = _find_user_kmi(km, idname, props)
         if kmi is None:
             continue
         layout.context_pointer_set("keymap", km)

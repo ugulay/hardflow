@@ -1,5 +1,8 @@
 # HardFlow Mode — Implementation Plan
 
+> **Historical.** HardFlow Mode has since been merged into the Draw tool
+> (`operators/draw_cut.py`); `operators/hardflow_mode.py` no longer exists.
+
 *Modal "hijack" context, Smart Bevel + edge flow, and a Command-Pattern undo
 journal — designed to fit Hardflow's existing one-directional (ui/ops → core)
 architecture without a big-bang rewrite.*

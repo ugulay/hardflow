@@ -6,8 +6,9 @@ import bpy
 from bpy.types import Operator
 from bpy.props import EnumProperty
 
-from ..core import boolean, geometry
+from ..core import boolean, command, geometry
 from ..preferences import get_prefs
+from . import base
 
 
 _BOOL_MODES = [
@@ -47,51 +48,69 @@ class HARDFLOW_OT_boolean(Operator):
             self.report({'WARNING'}, "Select target meshes plus an active cutter")
             return {'CANCELLED'}
 
-        op = (self.operation if self.operation != 'SLICE' else None)
-        self._failures = []
+        failures = []
         try:
-            if self.operation == 'SLICE':
-                self._slice(context, targets, cutter, solver, nd, cleanup)
-            elif nd:
-                for t in targets:
-                    boolean.add_boolean(t, cutter, op, solver)
-                boolean.stash_cutter(context, cutter, targets[0])
+            if nd:
+                self._live(context, targets, cutter, solver)
             else:
-                for t in targets:
-                    self._cut(context, t, cutter, op, solver, cleanup)
-                bpy.data.objects.remove(cutter, do_unlink=True)
+                failures = self._apply(context, targets, cutter, solver, cleanup)
         except Exception as ex:  # noqa: BLE001
             self.report({'ERROR'}, "Hardflow Boolean: %s" % ex)
             return {'CANCELLED'}
 
-        if self._failures:
-            self.report({'WARNING'}, self._failures[0])
+        if failures:
+            self.report({'WARNING'}, "%s (cutter kept)" % failures[0])
         else:
             self.report({'INFO'}, "Boolean %s on %d target(s)"
                         % (self.operation.capitalize(), len(targets)))
         return {'FINISHED'}
 
-    def _cut(self, context, target, cutter, op, solver, cleanup):
-        """Destructive cut with solver fallback + diagnosis. The cutter is deleted
-        right after, so the normal-repair retry inside robust_boolean is safe."""
-        ok, _used, msg = boolean.robust_boolean(context, target, cutter, op, solver)
-        if not ok:
-            self._failures.append(msg)
-        elif cleanup:
-            geometry.cleanup_mesh(target)
-
-    def _slice(self, context, targets, cutter, solver, nd, cleanup):
-        """Split each target in two: a DIFFERENCE half and an INTERSECT half (the
-        carved-out piece), mirroring the draw tool's SLICE."""
+    def _apply(self, context, targets, cutter, solver, cleanup):
+        """Destructive: cut every target, each one all-or-nothing (a Slice never
+        leaves an uncut twin behind). The cutter is the user's own object, so it
+        is only consumed when every cut succeeded. Returns the failure messages."""
+        failures = []
         for t in targets:
-            other = boolean.duplicate_object(context, t)
-            if nd:
-                boolean.add_boolean(t, cutter, 'DIFFERENCE', solver)
-                boolean.add_boolean(other, cutter, 'INTERSECT', solver)
+            pairs = [(t, self.operation)]
+            other = None
+            if self.operation == 'SLICE':
+                other = boolean.duplicate_object(context, t)
+                pairs = [(t, 'DIFFERENCE'), (other, 'INTERSECT')]
+            cuts = [base.BooleanCutCommand(context, ob, cutter, op, solver,
+                                           snapshot_name="hf_boolean_%d" % i)
+                    for i, (ob, op) in enumerate(pairs)]
+            macro = command.MacroCommand(cuts, label="Boolean")
+            try:
+                macro.execute()
+            except RuntimeError as ex:
+                failures.append(str(ex))
+                if other is not None:
+                    mesh = other.data
+                    bpy.data.objects.remove(other, do_unlink=True)
+                    if mesh.users == 0:
+                        bpy.data.meshes.remove(mesh)
             else:
-                self._cut(context, t, cutter, 'DIFFERENCE', solver, cleanup)
-                self._cut(context, other, cutter, 'INTERSECT', solver, cleanup)
-        if nd:
-            boolean.stash_cutter(context, cutter, targets[0])
-        else:
+                if cleanup:
+                    for ob, _op in pairs:
+                        geometry.cleanup_mesh(ob)
+            finally:
+                for cmd in cuts:
+                    cmd.free()
+        if not failures:
             bpy.data.objects.remove(cutter, do_unlink=True)
+        return failures
+
+    def _live(self, context, targets, cutter, solver):
+        """Non-destructive: live modifiers. In a Slice the carved-out piece gets
+        its own cutter, parented to it -- sharing one would break its cut as soon
+        as it is moved away."""
+        for t in targets:
+            if self.operation != 'SLICE':
+                boolean.add_boolean(t, cutter, self.operation, solver)
+                continue
+            other = boolean.duplicate_object(context, t)
+            twin = boolean.duplicate_object(context, cutter, "_slice_cutter")
+            boolean.add_boolean(t, cutter, 'DIFFERENCE', solver)
+            boolean.add_boolean(other, twin, 'INTERSECT', solver)
+            boolean.stash_cutter(context, twin, other)
+        boolean.stash_cutter(context, cutter, targets[0])

@@ -33,6 +33,21 @@ class HARDFLOW_T_draw(WorkSpaceTool):
          {"properties": [("use_scene_mode", True)]}),
     )
 
+    # Called by Blender as a plain function: no self.
+    def draw_settings(context, layout, _tool):
+        from .. import preferences
+        from ..ui import widgets
+        scene = context.scene
+        layout.prop(scene, "hardflow_draw_mode", text="")
+        layout.prop(scene, "hardflow_draw_shape", text="")
+        layout.prop(scene, "hardflow_draw_plane", text="")
+        prefs = preferences.get_prefs(context)
+        if preferences.is_real_prefs(prefs):
+            row = layout.row(align=True)
+            row.prop(prefs, "snap_enabled", text="", icon='SNAP_GRID')
+            row.prop(prefs, "geo_snap", text="", icon='SNAP_VERTEX')
+        widgets.live_toggle(layout, context)
+
 
 class HARDFLOW_T_move(WorkSpaceTool):
     bl_space_type = 'VIEW_3D'

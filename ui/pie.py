@@ -16,7 +16,6 @@
 #     habit); the small Curves pie lands it at its natural slot.
 #
 # Pie slot order: menu_pie() fills W, E, S, N, NW, NE, SW, SE.
-import bpy
 from bpy.types import Menu
 
 
@@ -98,8 +97,8 @@ class HARDFLOW_MT_pie_edit(Menu):
         _draw(pie, "mesh.hardflow_edge_bevel", "Edge Bevel", 'MOD_BEVEL')
         _draw(pie, "mesh.hardflow_loop_cut", "Loop Cut", 'MOD_MULTIRES')
         _open(pie, "HARDFLOW_MT_pie", "◂ Back", 'LOOP_BACK')
-        # HardFlow Mode (enters on Knife; Tab -> Extrude in-session).
-        _draw(pie, "mesh.hardflow_mode_knife", "HardFlow Mode", 'MOD_LINEART')
+        _draw(pie, "mesh.hardflow_draw", "Knife Polygon", 'MOD_LINEART',
+              shape='POLY', mode='KNIFE')
         _draw(pie, "object.hardflow_mirror", "Mirror", 'MOD_MIRROR')
 
 

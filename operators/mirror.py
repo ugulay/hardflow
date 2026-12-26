@@ -54,37 +54,41 @@ _PIVOTS = (
 )
 
 
-def view_direction(context):
-    """The direction the user is looking (camera -> scene), or None outside a 3D
-    view. Lives here so core/mirror stays free of bpy."""
+def view_vectors(context, obj=None):
+    """(right, look) of the 3D view -- `look` runs camera -> scene -- or None
+    outside one. In `obj`'s local space when given: a mirror runs along the
+    object's own axes, so a rotated object needs the view seen from inside it.
+    Lives here so core/mirror stays free of bpy."""
     space = getattr(context, "space_data", None)
     rv3d = getattr(space, "region_3d", None) if space is not None else None
     if rv3d is None:
         return None
-    # Row 2 of the view rotation is the view's +Z (pointing at the camera), so
-    # the look direction is its negation.
-    row = rv3d.view_matrix.to_3x3().row[2]
-    return (-row[0], -row[1], -row[2])
+    # Rows of the view rotation are the view's axes in world space; +Z points at
+    # the camera, so the look direction is its negation.
+    rows = rv3d.view_matrix.to_3x3().row
+    right, look = Vector(rows[0]), -Vector(rows[2])
+    if obj is not None:
+        inv = obj.matrix_world.to_quaternion().inverted()
+        right, look = inv @ right, inv @ look
+    return tuple(right), tuple(look)
 
 
-def resolve_axis(context, axis):
+def resolve_axis(context, axis, obj=None):
     """Turn the `axis` property into a concrete 'X'/'Y'/'Z'. 'VIEW' resolves to
-    the left-right axis of the current view (core.mirror.screen_axis), falling
-    back to X with no viewport (headless, or F9 replayed from a script)."""
+    `obj`'s axis closest to the screen's left-right (core.mirror.screen_axis),
+    falling back to X with no viewport (headless, or F9 from a script)."""
     if axis != 'VIEW':
         return axis
-    direction = view_direction(context)
-    if direction is None:
-        return 'X'
-    return mirror_math.screen_axis(direction)
+    view = view_vectors(context, obj)
+    return 'X' if view is None else mirror_math.screen_axis(view[0])
 
 
-def resolve_keep_positive(context, axis, flip=False):
+def resolve_keep_positive(context, axis, flip=False, obj=None):
     """Which half to keep: the one facing the camera, inverted by `flip`. With
     no viewport, keeps +axis so the result is deterministic."""
-    direction = view_direction(context)
-    keep = (mirror_math.keep_positive_side(direction, axis)
-            if direction is not None else True)
+    view = view_vectors(context, obj)
+    keep = (True if view is None
+            else mirror_math.keep_positive_side(view[1], axis))
     return (not keep) if flip else keep
 
 
@@ -108,7 +112,11 @@ def pivot_empty(context, obj, location):
         empty = bpy.data.objects.new(name, None)
         empty.empty_display_size = 0.1
         boolean.helper_collection(context).objects.link(empty)
+    # Same orientation as the object, so the plane follows its axes exactly like
+    # the geometry mode does.
     empty.location = location
+    empty.rotation_mode = 'QUATERNION'
+    empty.rotation_quaternion = obj.matrix_world.to_quaternion()
     empty.hide_render = True
     return empty
 
@@ -252,10 +260,14 @@ class HARDFLOW_OT_mirror(Operator):
         if not targets:
             self.report({'ERROR'}, "Mirror: select a mesh")
             return {'CANCELLED'}
-        axis = resolve_axis(context, self.axis)
-        keep_positive = resolve_keep_positive(context, axis, self.flip)
         done = 0
+        active = context.active_object
         for obj in targets:
+            # A live mirror about the active object runs along ITS axes.
+            frame = (active if self.pivot == 'ACTIVE' and active is not None
+                     and self.mode == 'MODIFIER' else obj)
+            axis = resolve_axis(context, self.axis, frame)
+            keep_positive = resolve_keep_positive(context, axis, self.flip, frame)
             try:
                 if self.mode == 'MODIFIER':
                     apply_mirror_modifier(

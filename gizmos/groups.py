@@ -193,7 +193,7 @@ def _setup_pushpull(gz, obj):
     center, normal = basis
     mw = obj.matrix_world
     co = mw @ center
-    nrm = (mw.to_3x3() @ normal).normalized()
+    nrm = geometry.world_normal(mw, normal)
     gz._obj = obj
     gz._edit = True
     gz._face_index = -1
@@ -237,13 +237,11 @@ def _setup_offset(gz, obj):
     center, normal = basis
     mw = obj.matrix_world
     co = mw @ center
-    nrm = (mw.to_3x3() @ normal).normalized()
+    nrm = geometry.world_normal(mw, normal)
     rot = _axis_basis(nrm)
     gz._obj = obj
     gz._axis_co = co
-    # Drag axis: any direction lying IN the face plane (the ring's local +X),
-    # so pulling the ring toward the centre grows the inset.
-    gz._plane_dir = (rot.to_3x3() @ Vector((1.0, 0.0, 0.0))).normalized()
+    gz._plane_no = nrm
     s = max(obj.dimensions) if any(obj.dimensions) else 1.0
     s = min(max(0.2 * s, 0.03), 1.5)
     gz.matrix_basis = Matrix.Translation(co) @ rot @ Matrix.Scale(s, 4)

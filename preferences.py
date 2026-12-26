@@ -555,6 +555,13 @@ class HARDFLOW_Preferences(AddonPreferences):
                     "Weighted Normal at the bottom)",
         default=True,
     )
+    depth_by_mouse: BoolProperty(
+        name="Set Depth With the Mouse",
+        description="After drawing a shape, move the mouse to set how deep it "
+                    "goes and click; a click without moving cuts all the way "
+                    "through. Off: every shape cuts through right away",
+        default=True,
+    )
     live_boolean_preview: BoolProperty(
         name="Live Boolean Preview",
         description="While drawing a Cut/Make/Intersect, show the actual boolean "
@@ -703,6 +710,7 @@ class HARDFLOW_Preferences(AddonPreferences):
             col.prop(self, "cleanup_after_cut")
             col.separator()
             col.label(text="Live preview", icon='HIDE_OFF')
+            col.prop(self, "depth_by_mouse")
             col.prop(self, "live_boolean_preview")
             col.prop(self, "live_preview_max_verts")
             col.separator()

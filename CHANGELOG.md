@@ -3,6 +3,84 @@
 Notable changes in this project. Versioning follows [SemVer](https://semver.org)
 logic: minor versions add features, patch versions fix bugs.
 
+## [Unreleased]
+
+## [1.24.0] — 2026-12-26
+
+Drawing a cut now explains itself: the mouse sets the depth, the result stays
+editable in the sidebar, common holes and slots are one click away, and every tool
+shows its keys with F1. The interface speaks Turkish and lengths follow the scene's
+unit. Many fixes come from a review of the whole code base, and some from recording
+the new demo clips. Tests: 209/209 pure, 216/216 headless in Blender 5.3.1.
+
+### Added
+- **Set the depth with the mouse**: after a shape is drawn, move for the depth and
+  click. Clicking at once (or **T**) cuts all the way through, **R** repeats the last
+  depth, **Backspace** goes back to the shape. *Set Depth With the Mouse* in the
+  preferences turns the step off.
+- **Cuts** section under Boolean: the active object's live cuts with their values,
+  hide, select, apply and delete, next to a **Live / Permanent** switch.
+- **Cut presets**: M3-M8 screw holes, nut pocket, slot, pockets and a vent, placed
+  with one click (Ctrl+Wheel resizes). Save your own from any live cut.
+- **Right-click menu** for objects and Edit Mode, with the tools that fit.
+- **Tool settings in the header** of the toolbar's Draw tool: operation, shape,
+  plane, Live / Permanent, snapping and presets.
+- **Scene units everywhere**: tools show lengths in the scene's unit and accept one
+  while typing (`5mm`, `2.5cm`, `3in`).
+- **Turkish interface**: every label, tooltip and viewport text. `tools/ui_strings.py`
+  lists what a new string still needs.
+- Drawing without an active mesh makes a new solid or face.
+- **Editable cuts**: a non-destructive cut remembers how it was
+  drawn. Width, height, depth, corner radius, rotation, inset, sides, array,
+  mirror and the bevelled cutter stay editable, and both halves of a Slice
+  follow. A cutter edited by hand is locked until you press *Rebuild*.
+- **Surface From Curves** (Curves section): loft through sections, fill four
+  joined curves (Coons patch) or sweep a profile along two rails. Quad mesh,
+  F9-adjustable, optional live thickness so the sheet can be cut.
+
+### Fixed
+- **Edit Mode work could be lost**: Push/Pull, Offset and their gizmos restored
+  the mesh as it was on *entering* Edit Mode.
+- A boolean that erases the target or changes nothing is now a failure that rolls
+  back. Cutting one linked duplicate no longer changes the others.
+- Boolean (Selected) keeps your cutter when a cut fails, and a failed Slice leaves
+  no uncut copy. In a live Slice each half has its own cutter.
+- A cut with an explicit depth on the SURFACE plane goes the full depth, not half;
+  the shape buttons no longer reopen the previously drawn shape.
+- Square / Sweep / Panel Line sections keep their width round corners.
+- Alt+X picks the screen's left-right axis in tilted views and on rotated objects.
+- Picking on objects with live booleans or bevels hits the face under the cursor,
+  and drawing on such a face lines up with its real edges.
+- Offset, Edge Bevel and the bake cage use real metres on scaled objects; the cage
+  includes the low poly's modifiers.
+- Pushing a free-standing face gives a closed box. Drawing a face in Edit Mode
+  welds only that face. Edit Mode Offset leaves the inner face selected. A knife
+  drawn beside the mesh no longer slices all of it. The Edit Mode knife scores every
+  side of the shape, not only the first.
+- The Offset gizmo works from any side of the ring. Pipe and Cable no longer snap
+  to their own preview. Destructive INSERTs no longer crash on commit.
+- A cut that goes all the way through uses a cutter as long as the model needs, not
+  at least two metres.
+- Placing a preset no longer tips it into the hole being previewed.
+- Push/Pull and Offset highlight the face being moved, not another one.
+- A key pressed right after starting Draw acts at the cursor; the shortcut bar no
+  longer covers the status panel.
+- Cutters, decals and INSERTs show up when made in a second scene. Fix Shading
+  works on moved objects. Renaming a library decal can't overwrite another.
+
+### Changed
+- **HardFlow Mode is part of the Draw tool.** Ctrl+Shift+X starts Draw with a polygon
+  on Knife; Tab goes on to the other operations. The separate operators are gone.
+- The viewport shows one short status line and the few keys that matter; **F1** lists
+  every key of the running tool.
+- The sidebar shows only what works in the current mode, and the Draw button and the
+  Box button are one.
+- A typed value in Push/Pull, Offset and Edge Bevel stays when the mouse moves;
+  Backspace clears it.
+- New demo clips in the README, recorded from the running add-on by
+  `docs/record_demos.py`.
+- Vertex / edge snapping projects the scene once per view, not on every mouse move.
+
 ## [1.23.0] — 2026-10-18
 
 Feature release, and the largest since 1.0. It began as a review pass --

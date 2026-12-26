@@ -21,8 +21,8 @@ import bpy
 from bpy.types import Operator
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
 
-from ..core import bake as bake_core, boolean
-from ..preferences import get_prefs
+from ..core import bake as bake_core, boolean, geometry
+from ..ui import draw as hud
 
 _BAKE_TYPE_ITEMS = (
     ('NORMAL', "Normal", "Tangent-space normal map -- the reason to bake"),
@@ -72,8 +72,12 @@ def build_cage(context, low, extrusion):
     cage = bpy.data.objects.get(name)
     if cage is not None and cage.type != 'MESH':
         cage = None
-    mesh = low.data.copy()
+    # The bake uses the low poly WITH its modifiers, and a cage must match it
+    # face for face, so the cage comes from the evaluated mesh.
+    evaluated = low.evaluated_get(context.evaluated_depsgraph_get())
+    mesh = bpy.data.meshes.new_from_object(evaluated)
     mesh.name = name
+    extrusion /= geometry.length_scale(low)          # metres -> local units
     bm = bmesh.new()
     try:
         bm.from_mesh(mesh)
@@ -130,8 +134,8 @@ class HARDFLOW_OT_make_cage(Operator):
             extrusion = bake_core.suggested_extrusion(object_size(low),
                                                       high_size)
         cage, extrusion = fit_cage(context, low, highs, extrusion)
-        self.report({'INFO'}, "Cage '%s' at %.4f m standoff"
-                    % (cage.name, extrusion))
+        self.report({'INFO'}, "Cage '%s' at %s standoff"
+                    % (cage.name, hud.length(extrusion)))
         return {'FINISHED'}
 
 
@@ -217,9 +221,10 @@ class HARDFLOW_OT_bake_highlow(Operator):
         # so a re-bake at a different size would silently keep the old one.
         # Blender's own baker leaves the result in memory too; save it from
         # the Image editor, or save the .blend.
-        self.report({'INFO'}, "Baked %s -> '%s' (%d px, %.4f m cage) -- "
+        self.report({'INFO'}, "Baked %s -> '%s' (%d px, %s cage) -- "
                               "unsaved, save the image or the .blend"
-                    % (self.bake_type, image.name, self.size, extrusion))
+                    % (self.bake_type, image.name, self.size,
+                       hud.length(extrusion)))
         return {'FINISHED'}
 
     # --- setup ------------------------------------------------------------

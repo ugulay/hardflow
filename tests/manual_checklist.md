@@ -62,7 +62,7 @@ Everything here is what's left: **the interactive tools.**
 
 **Track 2 — status bar + F9 redo.**
 - [ ] **Status bar:** start each modal tool (Draw, Push/Pull, Offset, Edge Bevel,
-      Loop Cut, Pipe/Cable/Sweep, HardFlow Mode) → the **bottom status bar** shows
+      Loop Cut, Pipe/Cable/Sweep) → the **bottom status bar** shows
       its key hints; the hint **clears** when the tool exits.
 - [ ] **F9 redo — Push/Pull:** push/pull a face, apply, press **F9** → "Adjust
       Last Operation" shows **Distance / Copy**; changing Distance re-extrudes
@@ -650,84 +650,9 @@ knurl) sections, the pie has no **Modify** slice, and the header menu has no
 
 ---
 
-## 20. HardFlow Mode ⭐ (Shadowing Engine — shared shell, Knife + Extrude verbs)
+## 20. Command journal in the modal tools
 
-Architecture: `docs/hardflow_mode_plan.md` + `docs/command_refactor.md`. The pure
-command journal (`core/command.py`) and the bpy-aware command layer
-(`operators/base.py`, incl. `MeshSnapshotCommand`, `BooleanCutCommand`,
-`boolean_chain`) are headless-verified (`tests/test_core.py`,
-`tests/test_blender.py`); only the modal verbs below need a viewport. Both verbs
-run on the shared `_HardflowModeModal` shell, so the snap/plane/undo checks below
-apply to each — verify them once on Knife, then spot-check on Extrude.
-
-**Entry points:**
-- [ ] **`Ctrl+Shift+X`** (rebindable in Preferences ▸ Keymap) enters HardFlow Mode
-      on the **Knife** verb; **pie ▸ Edit ▸ HardFlow Mode** does the same.
-
-**Shared shell (either verb):**
-- [ ] **`←` / `→`** cycles the construction **plane** (VIEW → **SURFACE** → X → Y →
-      Z; the HUD shows `plane …`). Drawn points snap onto the chosen plane through
-      the object origin (or the 3D cursor when nothing is active).
-- [ ] **SURFACE plane**: cycle to it, then the **first click** locks the plane to
-      the face under the cursor (aligned to the nearest face edge); the rest of the
-      footprint stays on that plane. When the ray misses geometry the HUD shows
-      `SURFACE(miss)` and it falls back to a view-facing plane.
-- [ ] **`Tab`** switches the active **verb** in-session (Knife ↔ Extrude) without
-      losing the points placed so far; the HUD label + help line update (Extrude
-      gains the `depth … (PgUp/PgDn)` readout).
-
-**HardFlow Mode Knife** (`mesh.hardflow_mode_knife`, F3 → "HardFlow Mode Knife"):
-
-Setup: a mesh in Object Mode, selected/active.
-- [ ] Moving the mouse shows a **snap marker** that recolors by target: **yellow**
-      vertex, **green** midpoint, **blue** on-edge, **white** grid.
-- [ ] **`X`** toggles the Ghost Grid snap (marker white ↔ geometry colors / free).
-- [ ] **Click** places points; the rubber-band segment follows the snapped cursor.
-- [ ] **`Backspace`** removes the last point (Command `undo()`); repeated presses
-      walk back through every placement.
-- [ ] **`Z` / `Enter` / double-click** with ≥3 points scores the drawn footprint
-      onto the active mesh; the info bar reports the knife ran.
-- [ ] **`Esc`** before committing rolls the whole session back (`undo_all()`) and
-      leaves the mesh untouched — no leftover `hf_mode_knife` snapshot in the
-      .blend's orphan mesh data.
-- [ ] After a commit, a **single `Ctrl+Z`** reverts the knife (one atomic undo
-      step — the modal never pushes its own per-step undo).
-
-**HardFlow Mode Extrude** (`mesh.hardflow_mode_extrude`, header menu ▸ Edit ▸
-"HardFlow Mode: Extrude", or F3):
-
-Setup: any scene (an active object sets the plane origin; else the 3D cursor).
-- [ ] Same snap marker / `X` snap / `←`/`→` plane / `Backspace` undo behaviour as
-      Knife (shared shell).
-- [ ] **PageUp / PageDown** change the extrude **depth** (HUD shows `depth … m`).
-- [ ] **`Z` / `Enter` / double-click** with ≥3 points builds a **new solid**
-      (prism) from the footprint, extruded along the plane normal; it becomes the
-      active/selected object and the info bar reports the n-gon + depth.
-- [ ] **`Esc`** before committing discards with no new object created.
-- [ ] After a commit, a **single `Ctrl+Z`** removes the whole solid (one atomic
-      undo step). Watch for: a degenerate (self-crossing / collinear) footprint —
-      it should report "degenerate footprint", not crash.
-
-**HardFlow Mode Cut / Add / Slice / Intersect** (v1.17 — boolean verbs;
-`mesh.hardflow_mode_cut`, header menu ▸ Edit ▸ "HardFlow Mode: Cut", or `Tab`
-from any verb):
-
-Setup: an active **mesh** (the boolean target). Use the **SURFACE** plane (`→`)
-and draw the footprint on a face.
-- [ ] **`Tab`** cycles Knife → Extrude → **Cut → Add → Slice → Intersect** → Knife;
-      the HUD title + bottom bar show the live verb.
-- [ ] **Cut**: draw a footprint on a face, `Enter`/double-click → a notch is
-      **subtracted** clean through the mesh (auto-pierced). One `Ctrl+Z` reverts.
-- [ ] **Add**: the footprint becomes a **boss standing proud** of the surface by
-      the `PageUp`/`PageDown` depth (unioned to the mesh).
-- [ ] **Slice**: the mesh is cut in two — the carved piece stays as a separate
-      `…_slice` object.
-- [ ] **Intersect**: only the mesh volume **inside** the drawn column survives.
-- [ ] A degenerate footprint reports cleanly; a boolean that can't resolve reports
-      a solver message and leaves the mesh **unchanged** (never half-cut). No
-      `hf_mode_cutter` object is left in the scene after a commit.
-- [ ] Without an active mesh (e.g. after Extrude created a floating solid then you
-      Tab to Cut on empty selection) it reports "needs an active mesh", no crash.
+HardFlow Mode is part of the Draw tool now; section 37 covers drawing.
 
 **Command adoption spot-check** — the `_FaceDragModal` tools (Push/Pull, Offset,
 Edge Bevel, Loop Cut) now run their live preview through
@@ -755,11 +680,7 @@ target **unchanged** — never half-cut, never an orphaned slice duplicate.
 
 **Premium HUD + viewport guides:**
 - [ ] Every modal tool's HUD now has a **bordered panel + accent header** (tool
-      title). Edge Bevel / Loop Cut show their title; HardFlow Mode shows
-      `HardFlow Mode · Knife/Extrude`.
-- [ ] In **HardFlow Mode**, dashed **axis guide lines** run through the snapped
-      cursor along the plane's two in-plane axes (colored per X/Y/Z plane, accent
-      for VIEW/SURFACE), and the snap marker is a **ring** colored by snap kind.
+      title), Edge Bevel and Loop Cut included.
 
 **High-poly live boolean preview** (`J` on):
 - [ ] With a **heavy** target (raise its poly count) and `live_preview_max_verts`
@@ -878,17 +799,13 @@ Use the N-panel **Decals ▸ Depth (Image Decals)** section (mirrors the prefs).
       you line up with (near-duplicates collapse to one line).
 - [ ] The top-left HUD is now shorter (status + one hint line) since the bar
       carries the toggles — nothing important was lost.
-- [ ] Enter **HardFlow Mode** (Ctrl+Shift+X). Same bottom bar (`[Tab] Knife`,
-      `[←/→] Plane: …`, `[X] Snap`, `[Enter] Commit`); the **Depth** chip is
-      accent-lit only on the **Extrude** verb. Alignment guides also light up
-      against placed points, alongside the existing per-plane axis guides.
 - [ ] At a **narrow viewport width** the bar left-anchors instead of sliding its
       first chips off-screen (never clipped on the left).
 
 ### Premium overlay unification — every modal tool (P0)
 
 The shortcut bar, framed HUD header, alignment guides, and ring snap marker used
-to be wired into only **Draw Cut** and **HardFlow Mode**. This pass extends the
+to be wired into only **Draw Cut**. This pass extends the
 same premium layer to every modal tool via the shared bases
 (`face_tool._FaceDragModal`, `pipe._CurveDraw`). Confirm each tool now shows it —
 behaviour (keys, drag, commit) is unchanged, so this is also the regression check.
@@ -986,7 +903,7 @@ was measured through the Blender MCP; the rest still needs a human.
 - [ ] Fallbacks say why in the HUD and still push: an outward pull, `C` Copy,
       Edit Mode, and a plane / open mesh (`open mesh -> plain extrude`).
 - [ ] A target over the **Live Preview Max Verts** cap: the drag previews the
-      plain extrude (`manifold on commit` in the HUD) and the committed result
+      plain extrude (`clean cut when applied` in the HUD) and the committed result
       is the boolean one.
 - [ ] Undo (Ctrl+Z) once returns the mesh to its pre-push state (the push is a
       single undo step, cutter included).
@@ -1012,7 +929,7 @@ trigger the teardown **without** pressing Esc or Enter.
       `bpy.data.meshes` must hold no `hf_*` snapshot (check the Blender File
       outliner view → Meshes).
 - [ ] Same with **Pipe / Cable / Sweep**: no stray preview curve left behind.
-- [ ] Same with **HardFlow Mode**, and with the **Trim Sheet editor** (the
+- [ ] Same with the **Trim Sheet editor** (the
       carved regions roll back to what they were on entry, like Esc).
 - [ ] Same with **Place Decal** and **Place Asset** — the hardest case: no
       preview object, no orphan material in the .blend afterwards.
@@ -1330,6 +1247,54 @@ matches how you actually work:
       header menu are unchanged.
 - [ ] Panel open/closed states survive a Blender restart (Blender stores
       them per screen, so a fresh file starts from the defaults above).
+
+## 36. Edit Cut, Surface From Curves and the audit fixes
+
+- [ ] Non-Destructive on, draw a box cut, select the cutter: **Hardflow ▸
+      Boolean ▸ Cuts** changes width, depth and corner radius live.
+- [ ] Move a cutter vertex in Edit Mode: the values lock, **Rebuild** restores.
+- [ ] Slice non-destructively, edit one cutter: both halves still match.
+- [ ] Two open curves → **Surface** lofts them; four joined curves fill; two rails
+      plus an active profile → **Two Rails**. F9 edits each.
+- [ ] Edit Mode: loop-cut, select a face, Push/Pull, Esc. The loop cut survives.
+- [ ] Offset gizmo: drag inward from the left, right, top and bottom of the ring.
+- [ ] Alt+X in a front view tilted down mirrors left to right; same on an object
+      rotated 90° about Z.
+- [ ] Square pipe with a long and a short leg keeps its width at the corner.
+- [ ] Pipe with Follow on: the live preview does not climb onto itself.
+
+## 37. Mouse depth, presets, units and the simpler interface
+
+**Depth step**
+- [ ] Ctrl+Shift+D, drag a box on a cube face, release: the outline freezes. Move the
+      mouse: the depth follows and shows at the cursor. Click: a pocket that deep.
+- [ ] Same, but click without moving: the cut goes all the way through.
+- [ ] In the depth step: type `5mm`, Enter. **T** goes through, **R** repeats the last
+      depth, **Backspace** returns to the shape, orbiting does not change the depth.
+- [ ] Look straight at the face: dragging any way still deepens the cut.
+- [ ] Preferences ▸ *Set Depth With the Mouse* off: shapes cut right away.
+
+**Draw tool**
+- [ ] Nothing selected, empty scene: Draw makes a new solid; Tab offers Join and Face.
+- [ ] Ctrl+Shift+X starts a polygon on Knife; Tab reaches every operation.
+- [ ] Toolbar ▸ Hardflow Draw: the header shows operation, shape, plane, Live, snapping
+      and presets, and follows the keys pressed while drawing.
+- [ ] F1 opens and closes the key list in Draw, Push/Pull, Offset, Edge Bevel, Loop
+      Cut and Pipe; it stays inside a narrow viewport.
+
+**Cuts and presets**
+- [ ] Switch to **Live**, cut twice: both are listed under **Cuts**; open one and edit
+      its width and depth. Delete removes the hole, not only the cutter.
+- [ ] Place *M6 Screw Hole*, resize with Ctrl+Wheel, click. Save a live cut as a
+      preset; it is still in the menu after a restart, and Remove takes it out.
+- [ ] Right-click in Object Mode and in Edit Mode: a Hardflow section with fitting tools.
+
+**Units and language**
+- [ ] Scene unit Millimeters: every tool shows mm, and `5` means 5 mm.
+- [ ] Push/Pull: lock a face, type `5`, then `c`: the value becomes 5 cm and Copy does
+      not toggle. Without a number, **C** still toggles Copy.
+- [ ] Blender in Turkish: panels, menus, tooltips and HUD are Turkish and nothing is cut
+      off in the panel at its default width.
 
 ---
 

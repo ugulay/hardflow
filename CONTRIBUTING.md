@@ -77,7 +77,7 @@ hardflow/
 │   └── asset.py            # append / orient / bind INSERTs + asset extras
 ├── operators/              # user actions
 │   ├── draw_cut.py         # main modal draw (box/circle/poly/ngon/slot/star/arc; live boolean)
-│   ├── hardflow_mode.py    # HardFlow Mode shell (Shadowing Engine) — Knife + Extrude verbs
+│   ├── presets.py          # save / remove cut presets
 │   ├── base.py             # operator-layer Command-Pattern (MeshSnapshotCommand / BooleanCutCommand)
 │   ├── hardops.py          # edge-weight / display / material / recalc-normals helpers
 │   ├── boolean_ops.py      # boolean from selected objects

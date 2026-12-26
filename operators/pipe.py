@@ -45,18 +45,20 @@ from mathutils import Vector
 
 from ..core import raycast, geometry, transform, snapping, path, physics
 from ..preferences import get_prefs
-from ..ui import draw as hud
+from ..translations import tr
+from ..ui import draw as hud, keys
 from . import hardops
 
 
-def surface_collider(context, lift):
+def surface_collider(context, lift, ignore=()):
     """Push-out collider for the cable gravity settle: a particle inside -- or
     hovering closer to -- the nearest visible surface than `lift` is moved onto
     that surface + lift, so the settled rope drapes over obstacles and rests on
     geometry instead of passing through. Module-level so the headless suite
     exercises the exact production collider."""
     def collide(p):
-        near = snapping.nearest_surface_point(context, p, 'VISIBLE')
+        near = snapping.nearest_surface_point(context, p, 'VISIBLE',
+                                              ignore)
         if near is None:
             return None
         loc, nrm = near
@@ -165,6 +167,11 @@ class _CurveDraw:
         clearance. This is the core fix for the tube sinking into the model."""
         return self._radius + self._offset
 
+    def _own_objects(self):
+        """What surface picking must ignore: the tool's live preview. It ends at
+        the cursor, so hitting it would lift every sample onto the tube itself."""
+        return () if self._preview is None else (self._preview,)
+
     def _sample(self, context, event):
         """Resolve the mouse to a 3D point through the shared snap chain:
         vertex/edge (exact) -> surface/face (lifted by radius+clearance) ->
@@ -184,7 +191,8 @@ class _CurveDraw:
 
         # 2) surface / face snap -- lift off the surface by radius + clearance
         if self._surface_lock:
-            surf = raycast.ray_cast_surface(context, region, rv3d, coord)
+            surf = raycast.ray_cast_surface(context, region, rv3d, coord,
+                                            ignore=self._own_objects())
             if surf is not None:
                 location, normal, _obj = surf
                 self._on_surface = True
@@ -223,7 +231,8 @@ class _CurveDraw:
             # each sample (segments=1) is enough and keeps the preview fast.
             segs = 1 if (self._stroking or self._smoothing(anchors)) \
                 else self._follow_segs
-            return snapping.drape_path(context, anchors, segs, self._lift())
+            return snapping.drape_path(context, anchors, segs, self._lift(),
+                                       ignore=self._own_objects())
         return list(anchors)
 
     def _anchor_list(self, include_cursor):
@@ -381,7 +390,10 @@ class _CurveDraw:
             context.area.tag_redraw()
         dirty = False
 
-        if event.type == 'MOUSEMOVE':
+        if event.type == 'F1' and event.value == 'PRESS':
+            hud.toggle_keys()
+
+        elif event.type == 'MOUSEMOVE':
             self._cursor3d = self._sample(context, event)
             if self._press_px is not None and self._cursor3d is not None:
                 px = (event.mouse_region_x, event.mouse_region_y)
@@ -484,34 +496,15 @@ class _CurveDraw:
         return out
 
     def _hud_lines(self):
-        def onoff(flag):
-            return "ON" if flag else "OFF"
-        controls = ("Wheel radius · Ctrl+Wheel clearance · "
-                    "V vertex · S/Tab surface · X grid")
-        params = "Radius %.3f m · Clearance %.3f m" % (self._radius, self._offset)
-        if self._can_follow:
-            controls += " · F follow"
-            params += " · Follow %s" % onoff(self._follow)
-        if self._can_smooth:
-            controls += " · C smooth"
-            params += " · Smooth %s" % onoff(self._smooth)
-        if self._has_profile:
-            controls += " · P profile"
-            params += " · Profile %s" % self._profile
+        bits = [tr("Radius: %s") % hud.length(self._radius),
+                tr("Clearance: %s") % hud.length(self._offset)]
         if self._has_sag:
-            controls += " · G gravity · Shift+Wheel %s" % (
-                "slack" if self._gravity else "sag")
-            params += (" · Slack %.2fx" % self._slack) if self._gravity \
-                else (" · Sag %.3f m" % self._sag)
-        return [
-            "%s — LMB click / drag freehand · Enter create · Backspace undo "
-            "· Esc cancel" % self._title,
-            controls,
-            params,
-            "Snap → vertex %s · surface %s · grid %s · now: %s"
-            % (onoff(self._geo_snap), onoff(self._surface_lock),
-               onoff(self._grid_snap), self._snap_kind or "free"),
-        ]
+            bits.append(tr("Slack: %.2fx") % self._slack if self._gravity
+                        else tr("Sag: %s") % hud.length(self._sag))
+        if not self._pts and not self._stroke:
+            return [tr("Click points or drag to draw freehand"),
+                    "   ".join(bits)]
+        return ["   ".join(bits)]
 
     def _draw_px(self, context):
         prefs = get_prefs(context)
@@ -535,26 +528,28 @@ class _CurveDraw:
         if cursor_px is not None and self._snap_kind is not None:
             hud.draw_snap_marker(cursor_px, kind=self._snap_kind, fallback=accent)
 
-        hud.draw_hud(region, self._hud_lines(), title=self._title, accent=accent)
-        hud.draw_shortcut_bar(region, self._shortcut_chips(), accent=accent)
+        edge = hud.draw_hud(region, self._hud_lines(), title=self._title,
+                            accent=accent)
+        hud.draw_shortcut_bar(region, self._shortcut_chips(), accent=accent,
+                              left=edge)
+        if hud.keys_shown():
+            hud.draw_key_list(region, keys.CURVE_KEYS, accent=accent)
 
     def _shortcut_chips(self):
         """Bottom shortcut-bar chips with the live engaged state -- the pressable,
         glanceable form of the HUD control line."""
         chips = [("Wheel", "Radius"),
-                 ("V", "Vertex", self._geo_snap),
-                 ("S/Tab", "Surface", self._surface_lock),
-                 ("X", "Grid", self._grid_snap)]
+                 ("S", "Surface", self._surface_lock)]
         if self._can_follow:
             chips.append(("F", "Follow", self._follow))
         if self._can_smooth:
             chips.append(("C", "Smooth", self._smooth))
         if self._has_profile:
-            chips.append(("P", self._profile))
+            chips.append(("P", self._profile.title()))
         if self._has_sag:
             chips.append(("G", "Gravity", self._gravity))
-            chips.append(("Sh+Wheel", "Slack" if self._gravity else "Sag"))
-        return chips + [("Enter", "Create"), ("Esc", "Cancel")]
+        return chips + [("Enter", "Create"),
+                        ("F1", "All Keys", hud.keys_shown()), ("Esc", "Cancel")]
 
     # --- commit / cleanup ------------------------------------------------
 
@@ -652,7 +647,7 @@ class HARDFLOW_OT_cable(_CurveDraw, Operator):
         scene collision is off (pref)."""
         if not self._collide_scene:
             return None
-        return surface_collider(context, self._lift())
+        return surface_collider(context, self._lift(), self._own_objects())
 
     def _route_points(self, context, anchors):
         pts = [(p[0], p[1], p[2]) for p in anchors]

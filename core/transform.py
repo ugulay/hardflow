@@ -180,3 +180,24 @@ def sweep_prism_span(distance, lift=None):
     d = abs(distance)
     e = max(1e-4, d * 1e-3) if lift is None else abs(lift)
     return (d - e) * 0.5, d + e
+
+
+def drag_depth(delta, axis_px, side_px, gate_px=8.0):
+    """How deep a mouse drag asks for: (depth, side).
+
+    `delta` is the drag in pixels, `axis_px` the 2D screen vector of one unit
+    along the depth axis and `side_px` the pixels one unit takes across the view.
+    Along a visible axis the drag follows it and `side` is the way it went. An
+    axis that points at the viewer has no direction on screen, so there the
+    distance dragged is the depth and `side` is 0. Within `gate_px` it is still a
+    click: (0, 0)."""
+    dist = math.hypot(delta[0], delta[1])
+    if dist < gate_px:
+        return 0.0, 0
+    length = math.hypot(axis_px[0], axis_px[1])
+    if length > 1e-6 and length >= 0.25 * side_px:
+        t = (delta[0] * axis_px[0] + delta[1] * axis_px[1]) / (length * length)
+        return abs(t), (1 if t >= 0.0 else -1)
+    if side_px <= 1e-6:
+        return 0.0, 0
+    return dist / side_px, 0

@@ -6,6 +6,8 @@
 # the existing snapshot_mesh / restore_mesh / _base / _committed flow. It lives in
 # operators/ (not core/) precisely because it drives bpy data via core.geometry;
 # the one-directional layer rule (ops -> core) is intact.
+import contextlib
+
 from ..core import command as _command
 from ..core import geometry
 from ..core import boolean
@@ -145,10 +147,12 @@ class BooleanCutCommand(MeshSnapshotCommand):
         self.solver = solver
         self.message = ""
         self.solver_used = None
+        self._shared = None     # mesh the target shared with others before the cut
         super().__init__(target, self._mutate_boolean,
                          label=label or self.label, snapshot_name=snapshot_name)
 
     def _mutate_boolean(self, target):
+        original = target.data
         ok, used, msg = boolean.robust_boolean(
             self.context, target, self.cutter, self.operation, self.solver)
         self.message = msg
@@ -158,6 +162,17 @@ class BooleanCutCommand(MeshSnapshotCommand):
             # reported (False, ...) rather than raising; we escalate to an
             # exception so the enclosing MacroCommand triggers atomic rollback.
             raise RuntimeError(msg)
+        # A linked duplicate got its own copy of the mesh for the cut.
+        self._shared = original if target.data != original else None
+
+    def _revert(self):
+        if self._shared is not None:
+            # The shared mesh was never cut: link it back instead of writing the
+            # snapshot into the private copy, so the duplicate stays linked.
+            boolean.relink_mesh(self.obj, self._shared)
+            self._shared = None
+            return
+        super()._revert()
 
 
 class LivePreviewCommand(HardFlowCommand):
@@ -220,6 +235,22 @@ class LivePreviewCommand(HardFlowCommand):
                 mod.solver = boolean.coerce_solver(self.solver)
             except (TypeError, AttributeError):
                 pass
+
+    @contextlib.contextmanager
+    def paused(self, context):
+        """The targets as they are without the preview, for a ray cast: a ray
+        into the previewed hole would pick its wall instead of the face."""
+        mods = [m for m in (t.modifiers.get(self.MOD_NAME) for t in self._targets)
+                if m is not None]
+        for m in mods:
+            m.show_viewport = False
+        try:
+            if mods:
+                context.view_layer.update()
+            yield
+        finally:
+            for m in mods:
+                m.show_viewport = True
 
     def clear(self, context=None):
         """Strip every temp modifier this command added. The optional scene sweep

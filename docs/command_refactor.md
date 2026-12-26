@@ -1,5 +1,8 @@
 # Command Pattern Refactor — `operators/base.py` + `draw_cut` proposal
 
+> **Historical.** HardFlow Mode has since been merged into the Draw tool
+> (`operators/draw_cut.py`); `operators/hardflow_mode.py` no longer exists.
+
 *Follow-up to `docs/hardflow_mode_plan.md`. This is the concrete "how": the named
 Command abstraction over the existing `_base` / `_committed` snapshot flow, and a
 step-by-step refactoring proposal for the modal tools — without breaking the

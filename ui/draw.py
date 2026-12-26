@@ -7,6 +7,8 @@ import blf
 from gpu_extras.batch import batch_for_shader
 
 from ..core import hud as _layout   # pure shortcut-bar + alignment-guide math
+from ..core import units as _units
+from ..translations import tr
 
 # Created lazily on first draw. gpu.shader.from_builtin() raises a SystemError
 # in --background mode (no GPU), and doing it at import time would break headless
@@ -297,6 +299,89 @@ def _theme_bar_colors():
         return _BAR_BG, _CHIP_BG, _KEY_RESTING, _HUD_TEXT
 
 
+# --- lengths in the scene's unit ---------------------------------------------
+
+def _scene_units():
+    """The scene's unit settings as keyword arguments for core.units."""
+    s = bpy.context.scene.unit_settings
+    return {'system': s.system, 'unit': s.length_unit, 'scale': s.scale_length}
+
+
+def length(value, signed=False):
+    """A distance as text in the scene's own unit."""
+    return _units.format_length(value, signed=signed, **_scene_units())
+
+
+def parse_length(text):
+    """A typed length ("5", "5mm") in Blender units, or None."""
+    return _units.parse_length(text, **_scene_units())
+
+
+def typed_char(typed, char):
+    """The character to append to a number being typed, '' when it does not
+    belong there."""
+    char = {'\u0131': 'i', '\u0130': 'i'}.get(char, char)   # Turkish i keys
+    return char if char and _units.accepts(typed, char) else ""
+
+
+# --- the F1 key list ---------------------------------------------------------
+
+_keys_shown = False
+
+
+def toggle_keys():
+    """F1 in any tool: show or hide the full key list (kept between tools)."""
+    global _keys_shown
+    _keys_shown = not _keys_shown
+
+
+def keys_shown():
+    return _keys_shown
+
+
+def draw_key_list(region, sections, accent=None):
+    """The full key list in the top left: a heading per section, then key and
+    meaning in two columns. Sections flow into another column when the region is
+    too low, and stop where it is too narrow."""
+    scale = _ui_scale()
+    bg, txt, border = _theme_hud_colors()
+    accent = tuple(accent) if accent is not None else _HUD_ACCENT
+    font_id = 0
+    size = int(round(12 * scale))
+    line, pad, margin = 18 * scale, 10 * scale, 16 * scale
+    blf.size(font_id, size)
+    blocks = [(tr(title), [(tr(k), tr(d)) for k, d in rows])
+              for title, _icon, rows in sections]
+    key_w = max(blf.dimensions(font_id, k)[0] for _t, rows in blocks
+                for k, _d in rows) + 14 * scale
+    text_w = max(blf.dimensions(font_id, d)[0] for _t, rows in blocks
+                 for _k, d in rows)
+    col_w = key_w + text_w + 2 * pad
+    # Leave the HUD and the shortcut bar at the bottom free.
+    room = max(line * 6, region.height - 200 * scale)
+    columns = _layout.flow_columns([(len(rows) + 1.5) * line
+                                    for _t, rows in blocks], room)
+    top = region.height - 60 * scale
+    x = margin
+    for column in columns:
+        if x > margin and x + col_w > region.width:
+            break
+        height = sum((len(blocks[i][1]) + 1.5) * line for i in column) + pad
+        _draw_rect(x, top - height, col_w, height, bg)
+        draw_rect_outline(x, top - height, col_w, height, border)
+        y = top - pad - size
+        for i in column:
+            title, rows = blocks[i]
+            draw_text(x + pad, y, title, accent, size)
+            y -= line
+            for key, desc in rows:
+                draw_text(x + pad, y, key, txt, size)
+                draw_text(x + pad + key_w, y, desc, fade_color(txt, 0.75), size)
+                y -= line
+            y -= line * 0.5
+        x += col_w + 8 * scale
+
+
 def draw_text(x, y, text, color=_HUD_TEXT, size=13):
     """A single blf label at screen (x, y) -- used for per-region names in the
     trim editor. Kept tiny so callers don't touch blf directly."""
@@ -330,9 +415,12 @@ def draw_hud(region, lines, color=None, title=None, accent=None):
     a constant physical size on hiDPI displays; the background/text/border colors
     come from the active theme so it blends with a light or dark theme. `lines`
     items can be either a plain str or a (text, rgba) pair; a pair is drawn in its
-    own color (e.g. to highlight the measurement line)."""
+    own color (e.g. to highlight the measurement line).
+
+    Returns the panel's right edge, for the shortcut bar beside it."""
     if not lines and not title:
-        return
+        return 0.0
+    title = tr(title) if title else title
     scale = _ui_scale()
     bg, txt, border = _theme_hud_colors()
     if color is None:
@@ -380,6 +468,7 @@ def draw_hud(region, lines, color=None, title=None, accent=None):
         blf.position(font_id, tx, ty, 0)
         blf.draw(font_id, text)
         ty -= line_h
+    return x0 + box_w
 
 
 def draw_cursor_label(pos, text, color=None, bg=None, accent=None):
@@ -440,7 +529,7 @@ def draw_alignment_guides(region, anchors, cursor, color=None, tol=6.0):
         draw_dashed_line(p1, p2, col, dash=10.0, gap=8.0, width=1.2)
 
 
-def draw_shortcut_bar(region, items, accent=None):
+def draw_shortcut_bar(region, items, accent=None, left=0.0):
     """A premium, translucent shortcut bar centered along the bottom of the
     viewport: each item renders as a pressable-looking chip ``[KEY] Label``.
 
@@ -449,7 +538,8 @@ def draw_shortcut_bar(region, items, accent=None):
     live state is legible without reading the HUD -- `accent` defaults to the brand
     blue but callers pass the user's line color to match the HUD. Sizes scale with
     the UI scale and the chip/text colors come from the theme. Text is measured
-    here; the row packing is core.hud.shortcut_bar_layout (pure + unit-tested).
+    here; `left` is the right edge of a HUD panel in the corner, which the bar
+    moves aside for when it would cover it; the row packing is core.hud.shortcut_bar_layout (pure + unit-tested).
     No-op for an empty list."""
     if not items:
         return
@@ -464,7 +554,7 @@ def draw_shortcut_bar(region, items, accent=None):
 
     norm, widths = [], []
     for it in items:
-        key, label = it[0], it[1]
+        key, label = tr(it[0]), tr(it[1])
         active = it[2] if len(it) > 2 else False
         blf.size(font_id, key_size)
         kw = blf.dimensions(font_id, key)[0]
@@ -479,7 +569,7 @@ def draw_shortcut_bar(region, items, accent=None):
     # bar height and vertical position track the UI scale with the chip widths.
     layout = _layout.shortcut_bar_layout(
         widths, region.width, margin=24.0 * scale, gap=8.0 * scale,
-        height=26.0 * scale, bottom=14.0 * scale)
+        height=26.0 * scale, bottom=14.0 * scale, left=left)
     bx, by, bw, bh = layout['bar']
     if not layout['chips']:
         return

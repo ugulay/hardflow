@@ -16,6 +16,7 @@ from bpy_extras.io_utils import ImportHelper
 
 from ..core import raycast, asset, decal_math, snapping, decal_image
 from ..preferences import get_prefs
+from ..translations import tr
 from ..ui import draw as hud
 
 
@@ -137,7 +138,8 @@ class HARDFLOW_OT_place_asset(Operator):
                 # Align the INSERT to the hit face's dominant edge (smart orient),
                 # so greeble snaps to panel lines; the user still rolls from there.
                 self._edge_tangent = raycast.face_edge_tangent(
-                    obj, index, matrix, normal)
+                    obj, index, matrix, normal,
+                    depsgraph=context.evaluated_depsgraph_get())
             self._apply_smart_placement(context)
 
         elif event.type == 'WHEELUPMOUSE' and event.value == 'PRESS':
@@ -210,9 +212,9 @@ class HARDFLOW_OT_place_asset(Operator):
         region, rv3d = context.region, context.region_data
         name = bpy.path.display_name_from_filepath(self.filepath)
         mode = "Cutter" if prefs.asset_as_cutter else "Insert"
-        lines = ["Asset (%s) — click place · wheel scale · [ ] roll · Esc cancel"
-                 % name,
-                 "Scale: %.3f   Mode: %s" % (self.size, mode)]
+        lines = [tr("Asset: %s") % name,
+                 tr("Click place · Wheel size · [ ] roll · Esc cancel"),
+                 tr("Scale: %.3f   Mode: %s") % (self.size, tr(mode))]
 
         if self._hit is not None:
             location, normal, obj = self._hit
@@ -228,10 +230,10 @@ class HARDFLOW_OT_place_asset(Operator):
                 if s is not None:
                     pts.append((s[0], s[1]))
             hud.draw_shape(pts, tuple(prefs.line_color), closed=True)
-            lines.append("Target: %s" % (obj.name if obj is not None else "?"))
+            lines.append(tr("Target: %s") % (obj.name if obj is not None else "?"))
         elif self._screen is not None:
             hud.draw_points([self._screen], (1.0, 0.3, 0.3, 1.0))
-            lines.append("No surface under cursor")
+            lines.append(tr("No surface under cursor"))
 
         hud.draw_hud(region, lines)
 
@@ -268,6 +270,7 @@ class HARDFLOW_OT_place_asset(Operator):
                     bpy.data.objects.remove(self._root, do_unlink=True)
                     self._root = None
                 meshes = [o for o in self._objects if o.type == 'MESH']
+                helpers = [o for o in self._objects if o.type != 'MESH']
                 op = 'DIFFERENCE' if prefs.asset_boolean == 'CUT' else 'UNION'
                 failures = []
                 asset.bind_cutters(context, meshes, obj, operation=op,
@@ -277,8 +280,10 @@ class HARDFLOW_OT_place_asset(Operator):
                 # Flattened cutters have no use for their helper empties/curves;
                 # drop them in both modes so they don't float unparented (and so
                 # their data doesn't linger as orphans).
-                self._discard_objects(
-                    [o for o in self._objects if o.type != 'MESH'])
+                self._discard_objects(helpers)
+                if not prefs.non_destructive:
+                    # The cut consumed the cutters: nothing may touch them again.
+                    meshes = self._objects = []
                 if failures:
                     self.report({'WARNING'}, failures[0])
                 self._select(context, meshes[0] if meshes else obj)
@@ -331,16 +336,19 @@ class HARDFLOW_OT_place_asset(Operator):
         self._cleanup(context)
 
     def _cleanup(self, context):
-        if not self._finalized:                 # cancelled -> discard the preview
-            self._discard_objects(getattr(self, "_objects", []))
-            self._objects = []
-            if self._root is not None and self._root.name in bpy.data.objects:
-                bpy.data.objects.remove(self._root, do_unlink=True)
-            self._root = None
         try:
-            bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
-        except (ValueError, AttributeError):
-            pass
+            if not self._finalized:             # cancelled -> discard the preview
+                self._discard_objects(getattr(self, "_objects", []))
+                self._objects = []
+                if self._root is not None and self._root.name in bpy.data.objects:
+                    bpy.data.objects.remove(self._root, do_unlink=True)
+                self._root = None
+        finally:
+            # Whatever happened above, never leave the overlay drawing.
+            try:
+                bpy.types.SpaceView3D.draw_handler_remove(self._handle, 'WINDOW')
+            except (ValueError, AttributeError):
+                pass
         if context.area is not None:
             context.area.tag_redraw()
 

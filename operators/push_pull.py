@@ -16,6 +16,8 @@ from bpy.props import FloatProperty, IntProperty, BoolProperty
 
 from .face_tool import _FaceDragModal
 from ..preferences import get_prefs
+from ..translations import tr
+from ..ui import draw as hud, keys
 from ..core import raycast, geometry, boolean, transform
 
 
@@ -51,6 +53,7 @@ class HARDFLOW_OT_push_pull(_FaceDragModal, Operator):
     _snapshot_name = "hf_pushpull_base"
     _select_warning = "Select face(s) to push/pull"
     _hud_title = "Push / Pull"
+    _keys = keys.PUSH_PULL_KEYS
     allow_negative = True                  # push (-) and pull (+) both valid
 
     _LAST_DISTANCE = 0.0   # remembered across runs -> R repeats the last amount
@@ -78,7 +81,7 @@ class HARDFLOW_OT_push_pull(_FaceDragModal, Operator):
         center, normal = basis
         mw = self.obj.matrix_world
         self.axis_co = mw @ center
-        self.axis_dir = (mw.to_3x3() @ normal).normalized()
+        self.axis_dir = geometry.world_normal(mw, normal)
         self.distance = 0.0
         self.typed = ""
         self.locked = True
@@ -93,7 +96,7 @@ class HARDFLOW_OT_push_pull(_FaceDragModal, Operator):
         poly = self.obj.data.polygons[self.face_index]
         mw = self.obj.matrix_world
         self.axis_co = mw @ poly.center
-        self.axis_dir = (mw.to_3x3() @ poly.normal).normalized()
+        self.axis_dir = geometry.world_normal(mw, poly.normal)
         self.distance = 0.0
         self.typed = ""
         self.locked = True
@@ -142,25 +145,25 @@ class HARDFLOW_OT_push_pull(_FaceDragModal, Operator):
         context = self._ctx
         prefs = get_prefs(context)
         if not self._final and len(obj.data.vertices) > prefs.live_preview_max_verts:
-            self._manifold_note = "manifold on commit"
+            self._manifold_note = tr("clean cut when applied")
             return False
         # Cutting a volume out of something that has no volume is meaningless
         # (and a DIFFERENCE on an open mesh can eat it), so an open / broken
         # target keeps the plain extrude.
         if boolean.mesh_health(obj)['non_manifold']:
-            self._manifold_note = "open mesh -> plain extrude"
+            self._manifold_note = tr("open mesh: plain extrude")
             return False
 
         mw = obj.matrix_world
         corners = [mw @ obj.data.vertices[i].co for i in poly.vertices]
         if len(corners) < 3:
             return False
-        push = (mw.to_3x3() @ poly.normal).normalized() * -1.0
+        push = geometry.world_normal(mw, poly.normal) * -1.0
         offset, thickness = transform.sweep_prism_span(self.distance)
         mesh = geometry.build_prism([c + push * offset for c in corners],
                                     push, thickness, name="hf_push_cutter")
         if mesh is None:
-            self._manifold_note = "cutter failed"
+            self._manifold_note = tr("no clean cut here")
             return False
         cutter = bpy.data.objects.new("hf_push_cutter", mesh)
         context.collection.objects.link(cutter)
@@ -173,7 +176,7 @@ class HARDFLOW_OT_push_pull(_FaceDragModal, Operator):
             if mesh.users == 0:
                 bpy.data.meshes.remove(mesh)
         if not ok:
-            self._manifold_note = "boolean failed -> plain extrude"
+            self._manifold_note = tr("cut failed: plain extrude")
             return False
         return True
 
@@ -225,36 +228,27 @@ class HARDFLOW_OT_push_pull(_FaceDragModal, Operator):
         return False
 
     def _tool_chips(self):
-        return [("C", "Copy", self.copy), ("D", "Manifold", self.dissolve),
+        return [("C", "Copy", self.copy), ("D", "Clean Cut", self.dissolve),
                 ("R", "Repeat"), ("X", "Snap", self.snap)]
 
     def _cursor_label(self):
-        return "%.3f m" % self.distance
+        return hud.length(self.distance)
 
     # --- HUD -------------------------------------------------------------
 
     def _hud_lines(self, context, prefs):
         accent = tuple(prefs.line_color)[:3] + (1.0,)
-        dim = (0.72, 0.72, 0.72, 1.0)
         if not self.locked:
-            top = ("Hover a face, then click to push/pull", accent)
-        else:
-            typed = ("  [typing %s]" % self.typed) if self.typed else ""
-            copy = "  (copy)" if self.copy else ""
-            infer = "  -> on geometry" if self._infer_hit else ""
-            note = ("  [%s]" % self._manifold_note) if self._manifold_note else ""
-            top = ("Distance:  %.3f m%s%s%s%s"
-                   % (self.distance, typed, copy, infer, note), accent)
-        last = HARDFLOW_OT_push_pull._LAST_DISTANCE
-        repeat = ("    R repeat %.3f m" % last) if abs(last) > 1e-6 else ""
-        return [
-            top,
-            ("Click face = lock    drag / type number = distance    "
-             "X snap %s    C copy %s    D manifold %s"
-             % ('ON' if self.snap else 'OFF', 'ON' if self.copy else 'OFF',
-                'ON' if self.dissolve else 'OFF'), dim),
-            ("Enter / click apply%s    Esc cancel" % repeat, dim),
-        ]
+            return [(tr("Click a face to push or pull it"), accent)]
+        bits = [tr("Distance: %s") % hud.length(self.distance)
+                + self._typed_note()]
+        if self.copy:
+            bits.append(tr("Copy"))
+        if self._infer_hit:
+            bits.append(tr("on geometry"))
+        if self._manifold_note:
+            bits.append(self._manifold_note)
+        return [("   ".join(bits), accent)]
 
     # --- non-modal apply (F9 redo / scripting) ---------------------------
 
@@ -272,7 +266,7 @@ class HARDFLOW_OT_push_pull(_FaceDragModal, Operator):
             if basis is None:
                 return {'CANCELLED'}
             _center, normal = basis
-            world = (mw.to_3x3() @ normal).normalized() * self.distance
+            world = geometry.world_normal(mw, normal) * self.distance
             disp = mw.inverted_safe().to_3x3() @ world
             geometry.flush_edit_mesh(obj)
             geometry.edit_extrude_faces(obj, disp, keep_original=self.copy)
@@ -280,7 +274,7 @@ class HARDFLOW_OT_push_pull(_FaceDragModal, Operator):
         if not (0 <= self.face_index < len(obj.data.polygons)):
             return {'CANCELLED'}
         poly = obj.data.polygons[self.face_index]
-        world = (mw.to_3x3() @ poly.normal).normalized() * self.distance
+        world = geometry.world_normal(mw, poly.normal) * self.distance
         disp = mw.inverted_safe().to_3x3() @ world
         self._ctx = context
         self._final = True

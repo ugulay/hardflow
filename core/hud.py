@@ -10,7 +10,7 @@
 
 
 def shortcut_bar_layout(chip_widths, region_width, margin=24.0, gap=8.0,
-                        height=26.0, bottom=14.0, row_gap=6.0):
+                        height=26.0, bottom=14.0, row_gap=6.0, left=0.0):
     """Pack a row of shortcut chips of the given pixel `chip_widths`, centered
     along the bottom edge of a `region_width`-wide viewport.
 
@@ -26,12 +26,17 @@ def shortcut_bar_layout(chip_widths, region_width, margin=24.0, gap=8.0,
     last ones out of sight. Each row is centered on its own; a row still wider
     than the viewport (a single over-wide chip) is left-anchored at `margin` so
     its first chips never slide off the left edge. Non-positive widths are
-    dropped; empty input yields an empty layout. Pure, unit-tested."""
+    dropped; empty input yields an empty layout. `left` is the right edge of a
+    panel in the bottom-left corner: the bar stays clear of it when there is room
+    beside it. Pure, unit-tested."""
     widths = [w for w in chip_widths if w > 0]
     if not widths:
         return {'bar': (0.0, bottom, 0.0, height), 'chips': [], 'rows': [],
                 'row_height': height, 'row_gap': row_gap}
-    avail = max(region_width - 2.0 * margin, 0.0)
+    start = max(margin, left + 2.0 * gap) if left > 0.0 else margin
+    if region_width - margin - start < max(widths):
+        start = margin
+    avail = max(region_width - margin - start, 0.0)
     # Greedy wrap: start a new row as soon as the next chip would overflow. A
     # lone chip wider than the available width keeps its own row -- there is
     # nothing left to split.
@@ -50,8 +55,8 @@ def shortcut_bar_layout(chip_widths, region_width, margin=24.0, gap=8.0,
     for r, row in enumerate(rows):
         total = sum(row) + gap * (len(row) - 1)
         x = (region_width - total) / 2.0
-        if x < margin:
-            x = margin
+        if x < start:
+            x = start
         lefts.append(x)
         totals.append(total)
         for w in row:
@@ -99,3 +104,17 @@ def alignment_guides(anchors, cursor, region_size, tol=6.0):
                 seen.add(key)
                 guides.append(((0.0, a[1]), (w, a[1])))
     return guides
+
+
+def flow_columns(heights, room):
+    """Split blocks of the given heights into columns no taller than `room`, in
+    order; returns the block indices per column. A block taller than `room` still
+    gets a column of its own."""
+    columns, used = [], 0.0
+    for i, h in enumerate(heights):
+        if not columns or used + h > room:
+            columns.append([])
+            used = 0.0
+        columns[-1].append(i)
+        used += h
+    return columns

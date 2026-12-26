@@ -12,7 +12,7 @@ One GPLv3 add-on instead of five paid ones.
 [![Blender 4.2+](https://img.shields.io/badge/Blender-4.2%2B-EA7600?logo=blender&logoColor=white)](https://www.blender.org/)
 [![Extension](https://img.shields.io/badge/Blender-Extension-orange?logo=blender&logoColor=white)](https://extensions.blender.org/)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.23.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.24.0-brightgreen.svg)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Patreon](https://img.shields.io/badge/Patreon-support%20the%20project-FF424D?logo=patreon&logoColor=white)](https://www.patreon.com/ugurgulay)
 [![Built with Claude](https://img.shields.io/badge/built%20with-Claude-D97757?logo=anthropic&logoColor=white)](https://www.anthropic.com/claude-code)
@@ -22,9 +22,30 @@ One GPLv3 add-on instead of five paid ones.
 ## See it in action
 
 <p align="center">
-  <img src="docs/img/hardflow-demo.gif" width="600" alt="Hardflow: boolean details added one at a time, then a turntable">
-  <br><sub>Boolean details cut and added one group at a time, then a turntable — every frame is real Hardflow output.</sub>
+  <img src="docs/gifs/draw-cut.gif" width="760" alt="Drawing a box on a panel, setting its depth with the mouse, then a round hole all the way through">
+  <br><sub><b>Draw to cut</b>: drag a shape, move for the depth, click.</sub>
 </p>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/gifs/presets.gif" alt="Placing a pocket and an M6 hole, then editing the pocket's width and corners in the sidebar" width="100%"><br><sub><b>Presets and live cuts</b>: place a pocket or a screw hole, then change its size in the sidebar.</sub></td>
+<td width="50%"><img src="docs/gifs/vent-radial.gif" alt="One drawn rectangle becomes a vent, one circle becomes six holes" width="100%"><br><sub><b>Vents and bolt circles</b>: one rectangle becomes a grill, one hole becomes six.</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/gifs/push-pull.gif" alt="Offsetting a face, pushing it in, then pulling a side out by a typed 15 mm" width="100%"><br><sub><b>Offset and Push/Pull</b>: inset a face, push it in, pull a side out by exactly 15 mm.</sub></td>
+<td width="50%"><img src="docs/gifs/edge-bevel.gif" alt="Bevelling an edge and sliding a loop cut in Object Mode" width="100%"><br><sub><b>Edge Bevel and Loop Cut</b>: without entering Edit Mode.</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/gifs/cable.gif" alt="A cable between two blocks drops with gravity and rests on a third" width="100%"><br><sub><b>Cables with gravity</b>: the rope rests on what is in its way.</sub></td>
+<td width="50%"><img src="docs/gifs/decal.gif" alt="Placing vent, hazard stripe and bolt decals from the bundled library" width="100%"><br><sub><b>Decals</b>: from the bundled library, sized with the wheel.</sub></td>
+</tr>
+</table>
+
+<sub>Recorded in Blender 5.3 from the running add-on; the mouse and keys are played by
+a script ([docs/record_demos.py](docs/record_demos.py)).</sub>
+
+<details>
+<summary>More pictures</summary>
 
 <table>
 <tr>
@@ -41,8 +62,10 @@ One GPLv3 add-on instead of five paid ones.
 </tr>
 </table>
 
-<sub>Every image is real Hardflow output — geometry built by the add-on's own
-boolean, shape and curve tools, rendered in Blender's Workbench.</sub>
+<sub>Geometry built by the add-on's own boolean, shape and curve tools, rendered in
+Blender's Workbench.</sub>
+
+</details>
 
 ## Install
 
@@ -55,31 +78,40 @@ pick the `hardflow` zip.
 
 1. Add a cube and stay in **Object Mode**, with the cube selected.
 2. Press **Ctrl+Shift+D** (or **Alt+Q** → *Cut*).
-3. Drag a box on the front face. Release. The hole is cut. (Prefer
-   click-click? That still works: click one corner, click the other.)
+3. Drag a box on the front face and release. Move the mouse for the depth and
+   click. Clicking without moving cuts all the way through. (Prefer click-click?
+   Click one corner, then the other.)
 4. Still drawing? **Tab** switches Cut → Slice → Make → Join → Intersect →
    Face → Knife, and **Q W E R T Y U I** switch the shape.
 
 Cutting a row of holes? Pick **Hardflow Draw Cut** from the toolbar (**T**)
 instead: it stays armed, so every cut is just another click, and it keeps the
-array, mirror and inset you dialed in. The N-panel **Mode** dropdown drives it.
+array, mirror and inset you dialed in. Operation, shape and plane are in the tool
+header above the viewport.
+
+Forgot a key? **F1** lists every key of the tool you are in.
 
 Everything also lives in the sidebar (**N**), the **Alt+Q** pie menu and the
 3D-View header menu, so you never have to memorise a key to find a tool. The
 sidebar is split the way the work goes: **Hardflow** to model, **HF Detail**
 for decals and kit parts, **HF Output** to finish and hand off.
-The three global keys: **Alt+Q** pie · **Ctrl+Shift+D** draw · **Alt+X** mirror.
+The global keys: **Alt+Q** pie · **Ctrl+Shift+D** draw · **Ctrl+Shift+X** polygon
+knife · **Alt+X** mirror.
 
 ## What you can do
 
-<img align="right" width="250" src="docs/tools.png" alt="The Hardflow sidebar: the Boolean hero plus the Build, Edit, Curves and Settings sections, with the HF Detail and HF Output tabs beside it">
+<img align="right" width="250" src="docs/tools.png" alt="The Hardflow sidebar: Live or Permanent, the shape buttons, cut presets and the values of a live cut">
 
 **Cut and build.** Draw Box / Circle / Polygon / N-gon / Slot / Star / Arc /
 Vent footprints straight onto a surface and cut, slice, union, intersect or
-score them. Type a number while drawing to lock an exact size. The grid snaps in
-real meters, not screen pixels, so a 20 mm hole is 20 mm from any camera angle.
-The real boolean result previews live while you draw. Drop Cube / Plane
-/ Cylinder / Cone / Sphere / Tube starters to model on.
+score them. Set the depth with the mouse, or type an exact size with a unit
+(`5mm`). The grid snaps in real units, not screen pixels, so a 20 mm hole is 20 mm
+from any camera angle. The real boolean result previews live while you draw. Drop
+Cube / Plane / Cylinder / Cone / Sphere / Tube starters to model on.
+
+**Cuts stay editable.** Switch to **Live** and every cut is listed in the sidebar
+with its width, depth, corners and array. Save one as a **preset** and place it
+again anywhere; screw holes, slots, pockets and a vent are built in.
 
 **Detail fast.** Array a cut along an axis or spin it into a **bolt circle**,
 mirror it across the model, inset or bevel the cut, and stamp the last shape
@@ -114,11 +146,10 @@ Shift for angle steps, cycle the drawing plane between view / surface /
 selected edges / X / Y / Z, and drop reference grids and guide lines to model
 against.
 
-**Stay non-destructive.** Press **N** and the cut leaves a live boolean modifier
-instead of applying; cutters are parked in their own collection, listed in the
-N-panel, and can be shown, re-selected, re-ordered or baked later. Booleans pick
-their own solver, retry on failure, and tell you *which* geometry broke instead
-of silently doing nothing.
+**Booleans that hold up.** A live cut is an ordinary Boolean modifier with its
+cutter in its own collection: hide it, select it or apply it later. Each cut picks
+its own solver and tries another when one fails; if none works, your mesh stays as
+it was and you are told why.
 
 **Bake the detail down.** **Bake High to Low** takes your detailed mesh onto
 the game mesh through a real **cage** — a copy of the low poly pushed out along
@@ -181,10 +212,12 @@ gravity** with real scene collision, so a rope actually drapes over the
 obstacles in your scene. **Detail Along Path** repeats a mesh along a curve for
 chain links, clips and corrugated hoses.
 
-**HardFlow Mode** (**Ctrl+Shift+X**) is the fluid, SketchUp-like way to work:
-draw a snapped polyline, then **Tab** through Knife → Extrude → Cut → Add →
-Slice → Intersect without leaving the session. The whole session is **one undo
-step**.
+**Surfaces from curves.** Loft through sections, fill four joined curves, or sweep a
+profile along two rails. The result is a clean quad mesh, with optional live
+thickness so you can cut into it.
+
+**In your language and units.** The whole interface is available in English and
+Turkish, and lengths are shown and typed in your scene's unit.
 
 → Full feature list with the module behind each item:
 **[docs/features.md](docs/features.md)**
@@ -195,12 +228,15 @@ step**.
 |-----|-----------|
 | Left drag | Press, drag, release: draws the shape in one gesture |
 | Left click | Place point / start-finish shape (click-click also works) |
+| Move, then click | Set the depth of the finished shape (click at once: all the way through) |
+| T / R | Depth step: through / last depth |
 | Enter / double-click | Close the POLY shape and apply |
-| Backspace | Delete the last POLY point |
+| Backspace | Delete the last POLY point; in the depth step, back to the shape |
 | Q W E R T Y U I | Shape: Box / Circle / Polygon / N-gon / Slot / Star / Arc / Vent |
 | [ / ] | Segment count (Arc: sweep angle · Vent: slat count) |
 | Tab / Shift+Tab | Mode: Cut / Slice / Make / Join / Intersect / Face / Knife |
-| 0–9 and . | Type an exact size |
+| 0–9 and . | Type an exact size, with a unit if you like (`5mm`) |
+| Shift+Wheel | Same as [ / ] |
 | ← / → | Drawing plane: View / Surface / Edges / X / Y / Z |
 | Shift+← / → | Rotate the grid in its plane |
 | X / V | Toggle grid snap / vertex-edge snap |
@@ -219,6 +255,7 @@ step**.
 | O | Project / Fixed extrude orientation |
 | Ctrl+Wheel | Grid density |
 | PgUp / PgDn | Cutter depth (Shift = fine) |
+| F1 | Show every key |
 | Right click / Esc | Cancel |
 
 **Modes:** Cut = boolean difference · Slice = split in two · Make = union ·
@@ -232,10 +269,10 @@ work in **Edit Mode**.
 ## Status
 
 Under active development, and usable today — every planned feature through
-**v1.22** is implemented, plus the one-press Mirror. The pure logic core has
-**192/192** unit tests that run without Blender, and the Blender-dependent paths
-have **198/198** headless tests (a real Cycles cage bake among them), verified in Blender 5.2.2 LTS against the 4.2
-LTS baseline. Interactive feel is checked by hand against
+**v1.24** is implemented. The pure logic core has over **200** unit tests that run
+without Blender, and the Blender-dependent paths have over **200** headless tests
+(a real Cycles cage bake among them), last run in Blender 5.3.1. The minimum is
+Blender 4.2 LTS. Interactive feel is checked by hand against
 [tests/manual_checklist.md](tests/manual_checklist.md).
 
 Found a bug? Please include your **System Console** output

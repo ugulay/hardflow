@@ -1,6 +1,6 @@
 # Command Pattern core -- a transactional journal of reversible operations.
 #
-# This is the "logic" layer for the HardFlow Mode undo/redo work: it is pure
+# This is the "logic" layer for the tools' in-session undo/redo: it is pure
 # Python (no bpy / bpy.ops / gpu / blf) so it stays unit-testable in plain
 # CPython, exactly like core/grid.py and core/snap.py. Operators build concrete
 # Commands whose _apply/_revert touch bpy data; this module only sequences them.

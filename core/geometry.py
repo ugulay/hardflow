@@ -3,8 +3,10 @@ import math
 
 import bpy
 import bmesh
+from mathutils import Vector
 
 from . import bevel as _bevel
+from . import cutshape as _cutshape
 from . import topology as _topology
 from . import transform as _transform
 
@@ -151,7 +153,7 @@ def _knife_footprint_faces(faces, local_corners, view_dir):
     `view_dir`: a face qualifies if its center projects inside the polygon, or any
     polygon corner projects inside the face. Restricting the bisect to these keeps
     a knife score local instead of slicing infinite planes across the whole mesh.
-    Returns the matching faces, or all of them as a fallback when none match."""
+    Returns the matching faces; none when the shape was drawn off the mesh."""
     from mathutils import Vector
     from . import grid as gridmod
     right, up = _footprint_basis(view_dir)
@@ -171,7 +173,7 @@ def _knife_footprint_faces(faces, local_corners, view_dir):
         # whose center sits inside the drawn loop.
         if gridmod.polygons_overlap(poly2, face2):
             out.append(f)
-    return out or list(faces)
+    return out
 
 
 def knife_polygon(obj, local_corners, view_dir):
@@ -203,6 +205,8 @@ def knife_polygon(obj, local_corners, view_dir):
         # Limit each pass to the faces under the footprint (re-gathered every
         # pass: a prior bisect changes the face set).
         faces = _knife_footprint_faces(bm.faces[:], local_corners, vd)
+        if not faces:
+            continue
         verts = {v for f in faces for v in f.verts}
         edges = {e for f in faces for e in f.edges}
         geom = list(verts) + list(edges) + list(faces)
@@ -242,11 +246,21 @@ def bisect_plane(obj, plane_co, plane_no, clear_inner=False, clear_outer=False):
     return cut
 
 
-def estimate_thickness(obj, factor=2.0, minimum=1.0):
-    """Thickness sufficient for the cutter to pierce all the way through the
-    object."""
-    d = obj.dimensions
-    return max(d.x, d.y, d.z, minimum) * factor
+def pierce_thickness(objects, origin, normal, fallback=1.0):
+    """Thickness of a cutter centred on the plane (`origin`, `normal`) that goes
+    all the way through `objects`: twice the distance to their farthest bounding
+    corner, plus a margin. Follows the model's own size, so a part of a few
+    millimetres doesn't get a metre-long cutter."""
+    n = Vector(normal).normalized()
+    o = Vector(origin)
+    reach = size = 0.0
+    for obj in objects:
+        size = max(size, obj.dimensions.length)
+        for corner in obj.bound_box:
+            reach = max(reach, abs((obj.matrix_world @ Vector(corner) - o).dot(n)))
+    if size <= 1e-9:
+        return fallback
+    return 2.0 * reach + 0.2 * size
 
 
 def bevel_cutter(mesh, width, segments=2, profile=0.5):
@@ -266,6 +280,33 @@ def bevel_cutter(mesh, width, segments=2, profile=0.5):
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
     bm.to_mesh(mesh)
     bm.free()
+    return mesh
+
+
+def chamfer_cutter(mesh):
+    """Bevel every edge of a cutter by a width scaled to the cutter's own size,
+    capped so a thin one doesn't collapse (the draw tool's C toggle)."""
+    if not mesh.vertices:
+        return mesh
+    size = max(max(v.co[i] for v in mesh.vertices)
+               - min(v.co[i] for v in mesh.vertices) for i in range(3))
+    return bevel_cutter(mesh, _transform.adaptive_dimension(
+        size, fraction=0.06, min_value=0.0005,
+        max_value=max(0.001, size * 0.3)))
+
+
+def build_cutter(recipe, name="hf_cutter"):
+    """Cutter mesh for a `core.cutshape` recipe, or None when the shape is
+    degenerate. The one builder behind the draw preview, the committed cutter
+    and the after-the-fact cut editor."""
+    from mathutils import Vector
+    sets, thickness = _cutshape.prism_sets(recipe)
+    apex = recipe.get('apex')
+    mesh = build_prisms(
+        [([Vector(c) for c in loop], Vector(d)) for loop, d in sets],
+        thickness, name=name, apex=Vector(apex) if apex else None)
+    if mesh is not None and recipe.get('chamfer'):
+        chamfer_cutter(mesh)
     return mesh
 
 
@@ -588,21 +629,32 @@ def build_pipe_mesh(points, profile_pts, name="Hardflow_Pipe", closed=False):
     if closed and len(pts) < 3:
         closed = False
 
-    # Per-point tangents (averaged at interior joints; wrapped when closed).
+    # Per-point tangent plus the mitre: at a joint the ring lies in the plane that
+    # halves the corner, where a constant-width tube has a wider cross-section --
+    # stretched by 1 / cos(half the turn) along the bend. Unit directions, so a
+    # long leg meeting a short one doesn't drag the plane off that bisector.
     n = len(pts)
-    tans = []
+    tans, mitres = [], []
     for i in range(n):
-        if closed:
-            t = pts[(i + 1) % n] - pts[(i - 1) % n]
-        elif i == 0:
-            t = pts[1] - pts[0]
-        elif i == n - 1:
-            t = pts[-1] - pts[-2]
-        else:
-            t = (pts[i + 1] - pts[i - 1])
-        if t.length < 1e-9:
-            t = Vector((0.0, 0.0, 1.0))
-        tans.append(t.normalized())
+        ways = []
+        if closed or i > 0:
+            ways.append(pts[i] - pts[i - 1])
+        if closed or i < n - 1:
+            ways.append(pts[(i + 1) % n] - pts[i])
+        ways = [w.normalized() for w in ways if w.length > 1e-9]
+        t = sum(ways, Vector())
+        if t.length < 1e-6:            # no direction, or the path doubles back
+            t = ways[0] if ways else Vector((0.0, 0.0, 1.0))
+        t = t.normalized()
+        tans.append(t)
+        mitre = None
+        if len(ways) == 2:
+            bend = ways[1] - ways[0]
+            if bend.length > 1e-6:
+                # Capped: a hairpin's true mitre runs off to infinity.
+                mitre = (bend.normalized(),
+                         min(1.0 / max(ways[0].dot(t), 1e-6), 3.0) - 1.0)
+        mitres.append(mitre)
 
     # Seed an up vector not parallel to the first tangent, then carry it along.
     up = Vector((0.0, 0.0, 1.0))
@@ -619,7 +671,13 @@ def build_pipe_mesh(points, profile_pts, name="Hardflow_Pipe", closed=False):
         side.normalize()
         vert_up = t.cross(side).normalized()
         up = vert_up           # carry forward to keep the frame from flipping
-        ring = [bm.verts.new(p + side * u + vert_up * v) for u, v in profile_pts]
+        ring = []
+        for u, v in profile_pts:
+            off = side * u + vert_up * v
+            if mitres[i] is not None:
+                axis, extra = mitres[i]
+                off += axis * (off.dot(axis) * extra)
+            ring.append(bm.verts.new(p + off))
         rings.append(ring)
 
     m = len(profile_pts)
@@ -682,6 +740,35 @@ def build_loft(loop_a, loop_b, caps=True, name="Hardflow_Loft"):
     return mesh
 
 
+def build_surface(rows, wrap=False, flip=False, name="Hardflow_Surface"):
+    """Quad mesh from equal-length rows of 3D points (core/surface grids).
+    `wrap` joins the last column back to the first (lofted rings). Points that
+    fall together -- a patch corner, sections meeting in a tip -- are welded,
+    so the sheet closes there. Smooth shaded. None when no face survives."""
+    if len(rows) < 2 or len(rows[0]) < 2:
+        return None
+    bm = bmesh.new()
+    grid = [[bm.verts.new(p) for p in row] for row in rows]
+    cols = len(rows[0])
+    for a, b in zip(grid, grid[1:]):
+        for i in range(cols if wrap else cols - 1):
+            j = (i + 1) % cols
+            quad = (a[i], a[j], b[j], b[i])
+            bm.faces.new(reversed(quad) if flip else quad).smooth = True
+    size = max(max(p[k] for r in rows for p in r)
+               - min(p[k] for r in rows for p in r) for k in range(3))
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=size * 1e-6)
+    # Winding already agrees face to face; recalculating normals would override
+    # `flip` on an open sheet.
+    if not bm.faces:
+        bm.free()
+        return None
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    return mesh
+
+
 def build_grid_mesh(segments, name="Hardflow_Grid"):
     """Build a wire reference grid (edges only, no faces) from a list of 2D line
     segments ((x1, y1), (x2, y2)) laid on the local XY plane -- the construction
@@ -723,6 +810,17 @@ def _delete_source_faces(bm, faces):
         bmesh.ops.delete(bm, geom=stale, context='FACES')
 
 
+def _leaves_interior(faces):
+    """Will extruding this region leave its source faces buried inside the solid?
+    Not when it is a free-standing sheet (a sketched face, the starter Plane):
+    there the source is the bottom of the new solid and has to stay. A closed
+    shell selected whole has no bottom either way; it just moves."""
+    region = set(faces)
+    edges = {e for face in faces for e in face.edges}
+    return (any(f not in region for e in edges for f in e.link_faces)
+            or not any(e.is_boundary for e in edges))
+
+
 def extrude_faces(obj, face_indices, local_vec, keep_original=False):
     """Push/Pull: extrude the given faces (indices into obj.data.polygons) and
     move the new region by `local_vec` (an object-local Vector). Edits obj.data
@@ -731,7 +829,7 @@ def extrude_faces(obj, face_indices, local_vec, keep_original=False):
     accounted for.
 
     `keep_original=False` removes the original (now interior) faces for a clean
-    extrude, matching Edit Mode. `True` leaves the starting face in place --
+    extrude, matching Edit Mode; a free-standing face stays and closes the solid. `True` leaves the starting face in place --
     the Ctrl / "Copy" push-pull that stacks a new volume on the face.
 
     An inward push drags the new side walls through whatever the face meets and
@@ -744,11 +842,12 @@ def extrude_faces(obj, face_indices, local_vec, keep_original=False):
     if not faces:
         bm.free()
         return False
+    interior = _leaves_interior(faces)
     res = bmesh.ops.extrude_face_region(bm, geom=faces)
     moved = [g for g in res['geom']
              if isinstance(g, bmesh.types.BMVert) and g.is_valid]
     bmesh.ops.translate(bm, vec=local_vec, verts=moved)
-    if not keep_original:
+    if interior and not keep_original:
         # extrude_face_region leaves the source faces behind as the (interior)
         # bottom cap; drop them so the result is a clean, manifold extrude.
         _delete_source_faces(bm, faces)
@@ -757,6 +856,29 @@ def extrude_faces(obj, face_indices, local_vec, keep_original=False):
     obj.data.update()
     bm.free()
     return True
+
+
+def face_on_axis(mesh, center, normal):
+    """Index of the face that `center` / `normal` (mesh-local) was moved or shrunk
+    into: facing the same way, with its centre nearest the line through them. An
+    edit renumbers the faces, so the picked index no longer names it. -1 on an
+    empty mesh."""
+    n = len(mesh.polygons)
+    if not n:
+        return -1
+    import numpy as np
+    centers = np.empty(n * 3, dtype=np.float32)
+    normals = np.empty(n * 3, dtype=np.float32)
+    mesh.polygons.foreach_get("center", centers)
+    mesh.polygons.foreach_get("normal", normals)
+    axis = np.array(normal, dtype=np.float32)
+    off = centers.reshape(-1, 3) - np.array(center, dtype=np.float32)
+    off -= np.outer(off @ axis, axis)
+    dist = (off * off).sum(axis=1)
+    dist[normals.reshape(-1, 3) @ axis < 0.9] = np.inf
+    # Two faces on the line (a stacked copy): the one the edit added last.
+    best = n - 1 - int(np.argmin(np.round(dist[::-1], 10)))
+    return best if np.isfinite(dist[best]) else -1
 
 
 def inset_faces(obj, face_indices, thickness, depth=0.0):
@@ -877,8 +999,11 @@ def selected_edge_basis(obj):
 
 def flush_edit_mesh(obj):
     """Write the live edit-mesh (including selection) back to obj.data. Call this
-    before snapshot_mesh in Edit Mode so the snapshot captures the current state."""
-    bmesh.update_edit_mesh(obj.data)
+    before snapshot_mesh in Edit Mode so the snapshot captures the current state.
+    (bmesh.update_edit_mesh would not do: it refreshes the viewport but leaves
+    obj.data as it was on entering Edit Mode, and restoring that snapshot throws
+    away everything edited since.)"""
+    obj.update_from_editmode()
 
 
 def restore_edit_mesh(obj, snapshot):
@@ -902,11 +1027,12 @@ def edit_extrude_faces(obj, local_vec, keep_original=False):
     faces = [f for f in bm.faces if f.select]
     if not faces:
         return False
+    interior = _leaves_interior(faces)
     res = bmesh.ops.extrude_face_region(bm, geom=faces)
     moved = [g for g in res['geom']
              if isinstance(g, bmesh.types.BMVert) and g.is_valid]
     bmesh.ops.translate(bm, vec=local_vec, verts=moved)
-    if not keep_original:
+    if interior and not keep_original:
         _delete_source_faces(bm, faces)                     # drop the old caps
     new_faces = {f for v in moved for f in v.link_faces}
     for f in bm.faces:
@@ -927,10 +1053,10 @@ def edit_inset_faces(obj, thickness, depth=0.0):
     faces = [f for f in bm.faces if f.select]
     if not faces:
         return False
-    res = bmesh.ops.inset_region(bm, faces=faces, thickness=thickness,
-                                 depth=depth, use_even_offset=True,
-                                 use_boundary=True)
-    inner = set(res.get('faces', []))
+    bmesh.ops.inset_region(bm, faces=faces, thickness=thickness, depth=depth,
+                           use_even_offset=True, use_boundary=True)
+    # The input faces ARE the inner ones now; the op's 'faces' output is the rim.
+    inner = {f for f in faces if f.is_valid}
     if inner:
         for f in bm.faces:
             f.select_set(f in inner)
@@ -978,6 +1104,7 @@ def edit_add_face(obj, local_corners, select=True, weld=True, weld_dist=1e-4):
     if len(local_corners) < 3:
         return False
     bm = bmesh.from_edit_mesh(obj.data)
+    old_verts = bm.verts[:]
     new_verts = [bm.verts.new(co) for co in local_corners]
     try:
         face = bm.faces.new(new_verts)
@@ -1002,7 +1129,10 @@ def edit_add_face(obj, local_corners, select=True, weld=True, weld_dist=1e-4):
     if weld:
         # Merge the new face's verts onto coincident existing ones so the face
         # shares edges with the mesh it was drawn against (connected geometry).
-        bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=weld_dist)
+        # Only new onto old: existing vertices that sit close together stay put.
+        doubles = bmesh.ops.find_doubles(bm, verts=bm.verts[:],
+                                         keep_verts=old_verts, dist=weld_dist)
+        bmesh.ops.weld_verts(bm, targetmap=doubles['targetmap'])
     bmesh.update_edit_mesh(obj.data, destructive=weld)
     return True
 
@@ -1029,20 +1159,63 @@ def nearest_edge_on_face(obj, face_index, local_point):
     return best
 
 
-def nearest_face_to_point(obj, local_point):
-    """Return the index of the base-mesh polygon whose center is nearest
-    `local_point` (object-local), or -1 for an empty mesh. Maps an evaluated-mesh
-    raycast hit (when generative modifiers push the hit face index past the base
-    mesh) back onto a base face. Exact for deform-only modifiers; a best-effort
-    nearest-pick for topology-changing ones (subdivision / array / mirror). Pure
-    mesh-data read."""
-    polys = obj.data.polygons
-    best_i, best_d = -1, None
-    for p in polys:
-        d = (local_point - p.center).length_squared
-        if best_d is None or d < best_d:
-            best_d, best_i = d, p.index
-    return best_i
+# Modifiers that move or reshade vertices but keep every face and its index.
+_INDEX_KEEPING_MODIFIERS = {
+    'ARMATURE', 'CAST', 'CORRECTIVE_SMOOTH', 'CURVE', 'DATA_TRANSFER', 'DISPLACE',
+    'HOOK', 'LAPLACIANDEFORM', 'LAPLACIANSMOOTH', 'LATTICE', 'MESH_DEFORM',
+    'NORMAL_EDIT', 'SHRINKWRAP', 'SIMPLE_DEFORM', 'SMOOTH', 'SURFACE_DEFORM',
+    'UV_PROJECT', 'UV_WARP', 'WARP', 'WAVE', 'WEIGHTED_NORMAL',
+}
+
+
+def keeps_face_indices(obj):
+    """Does a face index on the evaluated mesh name the same base-mesh face? Not
+    once a visible modifier rebuilds topology: a boolean or a subdivision
+    renumbers faces, including ones below the base count."""
+    return all(m.type in _INDEX_KEEPING_MODIFIERS
+               for m in obj.modifiers if m.show_viewport)
+
+
+def face_tree(obj):
+    """BVH tree over the base mesh, indexed by polygon. Build once per picking
+    session and hand it to `nearest_face_to_point`."""
+    from mathutils.bvhtree import BVHTree
+    me = obj.data
+    return BVHTree.FromPolygons([v.co for v in me.vertices],
+                                [tuple(p.vertices) for p in me.polygons])
+
+
+def nearest_face_to_point(obj, local_point, local_normal=None, tree=None):
+    """Index of the base-mesh polygon under an evaluated-mesh raycast hit (object
+    local), or -1 for an empty mesh. The nearest face by surface distance; when
+    several are about equally near (a hit beside an edge or on a bevel), the one
+    facing most like `local_normal`. Exact wherever the modifiers left the
+    surface in place, best effort on geometry they invented (an array copy)."""
+    if not obj.data.polygons:
+        return -1
+    tree = tree or face_tree(obj)
+    _co, _no, index, dist = tree.find_nearest(local_point)
+    if index is None:
+        return -1
+    if local_normal is None:
+        return index
+    reach = dist * 1.5 + max(obj.dimensions) * 1e-5 + 1e-7
+    return max(tree.find_nearest_range(local_point, reach),
+               key=lambda hit: hit[1].dot(local_normal),
+               default=(None, None, index, dist))[2]
+
+
+def length_scale(obj):
+    """World metres per local unit of `obj`. Averaged over the axes, so it is
+    exact for a uniform scale and a fair middle for an uneven one."""
+    s = obj.matrix_world.to_scale()
+    return max((abs(s.x) + abs(s.y) + abs(s.z)) / 3.0, 1e-9)
+
+
+def world_normal(matrix, normal):
+    """Object-local face normal -> unit world normal. Normals transform by the
+    inverse transpose; the plain matrix tilts them under non-uniform scale."""
+    return (matrix.inverted_safe().to_3x3().transposed() @ normal).normalized()
 
 
 def _next_loop_edge(edge, vert):
@@ -1526,7 +1699,7 @@ def edit_knife_polygon(obj, local_corners, view_dir):
     if n < 2:
         return 0
     bm = bmesh.from_edit_mesh(obj.data)
-    sel_faces = [f for f in bm.faces if f.select]
+    selected = {f for f in bm.faces if f.select}
     scored = 0
     closed = n >= 3
     count = n if closed else n - 1
@@ -1543,15 +1716,24 @@ def edit_knife_polygon(obj, local_corners, view_dir):
         # Re-gather the target geometry each pass: a prior bisect changes it.
         # Restrict to selected faces (if any) AND to the drawn footprint so the
         # score stays local instead of slicing the whole selection.
-        base = [f for f in bm.faces if f.select] if sel_faces else bm.faces[:]
+        base = [f for f in selected if f.is_valid] if selected else bm.faces[:]
         faces = _knife_footprint_faces(base, local_corners, vd)
+        if not faces:
+            continue
         verts = {v for f in faces for v in f.verts}
         edges = {e for f in faces for e in f.edges}
         geom = list(verts) + list(edges) + list(faces)
-        bmesh.ops.bisect_plane(bm, geom=geom, dist=1e-6, plane_co=a,
-                               plane_no=plane_no, clear_inner=False,
-                               clear_outer=False)
+        res = bmesh.ops.bisect_plane(bm, geom=geom, dist=1e-6, plane_co=a,
+                                     plane_no=plane_no, clear_inner=False,
+                                     clear_outer=False)
+        if selected:
+            # A split leaves one half unselected; it is still part of the target.
+            selected.update(g for g in res['geom']
+                            if isinstance(g, bmesh.types.BMFace))
         scored += 1
+    for f in selected:
+        if f.is_valid:
+            f.select_set(True)
     bmesh.update_edit_mesh(obj.data)
     return scored
 

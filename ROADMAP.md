@@ -589,6 +589,8 @@ width; the `S` toggle is the opt-in). Landed items are syntax + pure + headless
 verified (run live against a standalone `bpy` build); the modal GUI is tracked in
 `tests/manual_checklist.md` §16/§20.
 Design + status: `docs/hardflow_mode_plan.md`, `docs/command_refactor.md`.
+*(HardFlow Mode was later merged into the Draw tool; `operators/hardflow_mode.py` is
+gone.)*
 
 **Shadowing Engine** — shadow native tools instead of wrapping them (a modal
 operator can't intercept another modal's events):
@@ -910,6 +912,21 @@ bake), Blender 5.2.2 LTS against the 4.2 LTS floor. The modal, gesture and
 bake-quality items that no assertion can judge are in
 `tests/manual_checklist.md` sections 25-35.
 
+## v1.24 — Editable cuts and an interface that explains itself
+- [x] **Edit Cut**: live cutters stay parametric (`core/cutshape.py`,
+      `operators/cut_params.py`) and are edited where they are listed.
+- [x] **Surface From Curves**: loft, four-sided patch, two rails
+      (`core/surface.py`, `operators/surface.py`).
+- [x] Mouse-set depth, Live / Permanent switch, cut presets (`core/presets.py`).
+- [x] Short HUD with an F1 key list, tool header settings, contextual sidebar,
+      right-click menu.
+- [x] Scene units (`core/units.py`) and a full Turkish interface.
+- [x] One shared snap chain (`core/snapping.py`) and one boolean chain: HardFlow Mode
+      merged into the Draw tool.
+- [x] README clips recorded from the running add-on (`docs/record_demos.py`).
+
+Verified: pure 209/209, headless 216/216 in Blender 5.3.1.
+
 ## Feature gap pass (pre-publish)
 A feature audit of common hard-surface workflows. Closed in this pass:
 - [x] **Numeric exact-size entry** in the draw tool — type a dimension to lock
@@ -933,6 +950,11 @@ Closed in a later pass (now implemented + verified):
 Not separately planned (covered by an existing tool):
 - **EXTRACT** — *covered by Slice*, which already keeps both the object and the
   carved piece, so it is not implemented separately.
+
+## Next
+- [ ] **NURBS / STEP trial**: OpenCASCADE (`cadquery-ocp`) as a separate optional
+      package, because the wheel is 47–68 MB per platform. Export first.
+- [ ] Brand icons for the tools (needs artwork).
 
 ## Known limitations
 - Concave polygons work; self-intersecting ones produce a broken cutter.

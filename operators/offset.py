@@ -15,6 +15,8 @@ from .face_tool import _FaceDragModal
 from ..core import raycast, geometry, grid, snap
 from ..core import offset as inset_math
 from ..preferences import get_prefs
+from ..translations import tr
+from ..ui import draw as hud, keys
 
 
 class HARDFLOW_OT_offset(_FaceDragModal, Operator):
@@ -46,6 +48,7 @@ class HARDFLOW_OT_offset(_FaceDragModal, Operator):
     _snapshot_name = "hf_offset_base"
     _select_warning = "Select face(s) to offset"
     _hud_title = "Offset"
+    _keys = keys.OFFSET_KEYS
     allow_negative = True                  # the EXTRUDE phase can recess inward
 
     _LAST_THICKNESS = 0.0   # remembered across runs -> R repeats the last inset
@@ -72,7 +75,7 @@ class HARDFLOW_OT_offset(_FaceDragModal, Operator):
         center, normal = basis
         mw = self.obj.matrix_world
         self.plane_co = mw @ center
-        self.plane_no = (mw.to_3x3() @ normal).normalized()
+        self.plane_no = geometry.world_normal(mw, normal)
         co = (event.mouse_region_x, event.mouse_region_y)
         region, rv3d = context.region, context.region_data
         self.pick0 = raycast.ray_to_plane(region, rv3d, co,
@@ -88,7 +91,7 @@ class HARDFLOW_OT_offset(_FaceDragModal, Operator):
         poly = self.obj.data.polygons[self.face_index]
         mw = self.obj.matrix_world
         self.plane_co = mw @ poly.center
-        self.plane_no = (mw.to_3x3() @ poly.normal).normalized()
+        self.plane_no = geometry.world_normal(mw, poly.normal)
         region, rv3d = context.region, context.region_data
         self.pick0 = raycast.ray_to_plane(region, rv3d, co,
                                           self.plane_co, self.plane_no)
@@ -141,17 +144,18 @@ class HARDFLOW_OT_offset(_FaceDragModal, Operator):
         the snapshot first. Routes through the edit-mesh in Edit Mode."""
         if self.thickness <= 1e-6:
             return
+        inset = self.thickness / self._length_scale()     # metres -> local
         if self.edit:
             if self.phase == 'EXTRUDE':
-                geometry.edit_inset_extrude_faces(obj, self.thickness,
+                geometry.edit_inset_extrude_faces(obj, inset,
                                                   self._extrude_vec())
             else:
-                geometry.edit_inset_faces(obj, self.thickness)
+                geometry.edit_inset_faces(obj, inset)
         elif self.phase == 'EXTRUDE':
             geometry.inset_extrude_faces(obj, [self.face_index],
-                                         self.thickness, self._extrude_vec())
+                                         inset, self._extrude_vec())
         else:
-            geometry.inset_faces(obj, [self.face_index], self.thickness)
+            geometry.inset_faces(obj, [self.face_index], inset)
 
     def _extrude_vec(self):
         """Object-local extrude vector for the inner face: the face normal scaled
@@ -221,8 +225,8 @@ class HARDFLOW_OT_offset(_FaceDragModal, Operator):
 
     def _cursor_label(self):
         if self.phase == 'EXTRUDE':
-            return "%+.3f m" % self.distance
-        return "%.3f m" % self.thickness
+            return hud.length(self.distance, signed=True)
+        return hud.length(self.thickness)
 
     def _remember_last(self):
         # Snapshot the committed phase into the redo flag before the journal is
@@ -235,31 +239,18 @@ class HARDFLOW_OT_offset(_FaceDragModal, Operator):
 
     def _hud_lines(self, context, prefs):
         accent = tuple(prefs.line_color)[:3] + (1.0,)
-        dim = (0.72, 0.72, 0.72, 1.0)
-        typed = ("  [typing %s]" % self.typed) if self.typed else ""
         if not self.locked:
-            top = ("Hover a face, then click to offset", accent)
-            line2 = ("Click face = lock    drag / type number = thickness    "
-                     "X snap %s" % ('ON' if self.snap else 'OFF'), dim)
-        elif self.phase == 'OFFSET':
-            infer = "  -> on geometry" if self._infer_hit else ""
-            top = ("Thickness:  %.3f m%s%s" % (self.thickness, typed, infer),
-                   accent)
-            line2 = ("drag / type = thickness    E = then extrude (recess/panel)"
-                     "    X snap %s" % ('ON' if self.snap else 'OFF'), dim)
-        else:  # EXTRUDE
-            infer = "  -> on geometry" if self._infer_hit else ""
-            top = ("Depth:  %+.3f m%s%s    (inset %.3f m)"
-                   % (self.distance, typed, infer, self.thickness), accent)
-            line2 = ("drag / type = recess depth (- in / + out)    "
-                     "X snap %s" % ('ON' if self.snap else 'OFF'), dim)
-        last = HARDFLOW_OT_offset._LAST_THICKNESS
-        repeat = ("    R repeat %.3f m" % last) if last > 1e-6 else ""
-        return [
-            top,
-            line2,
-            ("Enter / click apply%s    Esc cancel" % repeat, dim),
-        ]
+            return [(tr("Click a face to offset its border"), accent)]
+        if self.phase == 'OFFSET':
+            bits = [tr("Thickness: %s") % hud.length(self.thickness)
+                    + self._typed_note()]
+        else:
+            bits = [tr("Depth: %s") % hud.length(self.distance, signed=True)
+                    + self._typed_note(),
+                    tr("Inset %s") % hud.length(self.thickness)]
+        if self._infer_hit:
+            bits.append(tr("on geometry"))
+        return [("   ".join(bits), accent)]
 
     # --- non-modal apply (F9 redo / scripting) ---------------------------
 
@@ -270,6 +261,7 @@ class HARDFLOW_OT_offset(_FaceDragModal, Operator):
         if obj is None or obj.type != 'MESH' or self.thickness <= 1e-6:
             return {'CANCELLED'}
         mw = obj.matrix_world
+        inset = self.thickness / geometry.length_scale(obj)     # metres -> local
         if context.mode == 'EDIT_MESH':
             geometry.flush_edit_mesh(obj)
             if self.extrude:
@@ -277,22 +269,22 @@ class HARDFLOW_OT_offset(_FaceDragModal, Operator):
                 if basis is None:
                     return {'CANCELLED'}
                 _center, normal = basis
-                world = (mw.to_3x3() @ normal).normalized() * self.distance
+                world = geometry.world_normal(mw, normal) * self.distance
                 vec = mw.inverted_safe().to_3x3() @ world
-                geometry.edit_inset_extrude_faces(obj, self.thickness, vec)
+                geometry.edit_inset_extrude_faces(obj, inset, vec)
             else:
-                geometry.edit_inset_faces(obj, self.thickness)
+                geometry.edit_inset_faces(obj, inset)
             return {'FINISHED'}
         if not (0 <= self.face_index < len(obj.data.polygons)):
             return {'CANCELLED'}
         if self.extrude:
             poly = obj.data.polygons[self.face_index]
-            world = (mw.to_3x3() @ poly.normal).normalized() * self.distance
+            world = geometry.world_normal(mw, poly.normal) * self.distance
             vec = mw.inverted_safe().to_3x3() @ world
-            geometry.inset_extrude_faces(obj, [self.face_index], self.thickness,
+            geometry.inset_extrude_faces(obj, [self.face_index], inset,
                                          vec)
         else:
-            geometry.inset_faces(obj, [self.face_index], self.thickness)
+            geometry.inset_faces(obj, [self.face_index], inset)
         return {'FINISHED'}
 
     def draw(self, context):

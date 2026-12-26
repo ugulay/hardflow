@@ -8,15 +8,10 @@ For the short, artist-facing overview see the [README](../README.md); for
 per-version history see the [CHANGELOG](../CHANGELOG.md) and for what is next
 see the [ROADMAP](../ROADMAP.md).
 
-Every shipped feature through **v1.22**, grouped by the paid tool whose workflow
-it brings to Blender for free. The right column points at the implementing module.
-
-> **Super Modeling Mode (v1.14+)** — a SketchUp-fluidity / pro-pipeline
-> evolution on three new layers: the **Shadowing Engine** (HardFlow Mode verbs,
-> now with a SURFACE plane + `Tab` verb cycle + keymap/pie entry), a **per-modal
-> atomic macro** (Command-Pattern undo, now driving the direct-modeling tools and
-> the boolean cut chain), and **Smart Topology** (Smart Bevel + boolean n-gon
-> cleanup). See the *Super Modeling Mode* subsection at the end of the matrix.
+> **Super Modeling Mode (v1.14+)**: a **per-modal atomic macro** (one tool session is
+> one Blender undo step) and **Smart Topology** (Smart Bevel and boolean n-gon
+> cleanup). See the subsection at the end of the matrix. Its third part, HardFlow
+> Mode, is now part of the Draw tool.
 
 ### Boolean & drawing
 
@@ -202,11 +197,11 @@ width — see `docs/hardflow_mode_plan.md`.*
 
 | Feature | What it does | Where |
 |---------|--------------|-------|
-| Shadowing Engine | HardFlow Mode owns its own modal loop and routes the raw mouse through the core snap chain to bmesh — it never invokes Blender's native modal tools | `operators/hardflow_mode.py _HardflowModeModal` |
-| HardFlow Mode: Knife | Draw a snapped polyline on the Ghost Grid, score it onto the active mesh | `operators/hardflow_mode.py HARDFLOW_OT_mode_knife` |
-| HardFlow Mode: Extrude | Draw a footprint, PgUp/PgDn depth, build a new prism solid along the plane normal | `operators/hardflow_mode.py HARDFLOW_OT_mode_extrude`, `core/geometry.py build_prism` |
-| HardFlow Mode: Cut / Add / Slice / Intersect (v1.17) | Draw a footprint, extrude it into a cutter and boolean it against the active mesh — DIFFERENCE / UNION / split-in-two / keep-overlap — as an atomic solver-fallback chain (Cut/Slice/Intersect auto-pierce; Add stands a boss proud of the surface) | `operators/hardflow_mode.py HARDFLOW_OT_mode_cut/_build_boolean`, `operators/base.py BooleanCutCommand`, `core/boolean.py robust_boolean` |
-| Mode plane + verb cycle | The shell cycles VIEW / **SURFACE** (aligned to the face under the first click) / X / Y / Z, and `Tab` cycles the active verb (Knife → Extrude → **Cut → Add → Slice → Intersect**) in-session; enter it from **Ctrl+Shift+X** or the **Edit pie / menu** | `operators/hardflow_mode.py _surface_basis_at/_cycle_verb`, `keymaps.py`, `ui/pie.py` |
+| Draw tool, one for all | Knife, new solids and every boolean are operations of one tool (**Tab**); HardFlow Mode was merged into it. **Ctrl+Shift+X** starts it with a polygon on Knife | `operators/draw_cut.py`, `keymaps.py` |
+| Mouse-set depth | After the shape, move for the depth and click; a click without moving goes all the way through | `operators/draw_cut.py _modal_depth`, `core/transform.py drag_depth` |
+| Cut presets | Screw holes, slots, pockets, vents and your own saved cuts, stamped on any surface | `core/presets.py`, `operators/presets.py` |
+| Scene units | Lengths shown and typed in the scene's unit (`5mm`) | `core/units.py`, `ui/draw.py length` |
+| Key list | **F1** lists every key of the running tool | `ui/keys.py`, `ui/draw.py draw_key_list` |
 | Per-modal atomic macro | A tool session's edits live in a Command journal and commit as **one** Blender undo step; `Backspace` steps back, `Esc` rolls the session back. Now drives the direct-modeling tools' live preview (Push/Pull, Offset, Edge Bevel, Loop Cut) | `core/command.py`, `operators/base.py MeshSnapshotCommand`, `operators/face_tool.py` |
 | Atomic boolean chain | N cutters applied as an all-or-nothing MacroCommand — a mid-chain failure rolls the whole chain back (no half-baked cutters, no orphaned slice piece). Wired into the draw-cut destructive apply | `operators/base.py BooleanCutCommand/boolean_chain`, `operators/draw_cut.py _apply_destructive` |
 | Smart Bevel & support loops | Bevel + support/holding loops so the edge survives Subdivision (`S` on Edge Bevel, `-`/`=` tightness); a `~r=…` HUD readout shows the fillet radius the bevel settles to. Placement validated against a live Subdivision pass | `core/bevel.py support_loop_positions/beveled_fillet_radius`, `core/geometry.py smart_bevel_edges` |

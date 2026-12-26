@@ -1,6 +1,10 @@
 # Boolean operations. Provides both destructive (apply-and-delete) and
 # non-destructive (leave a modifier) paths.
 import bpy
+from mathutils import Matrix, Vector
+
+from . import boolcheck, geometry, preview_cache
+from .scene import ensure_collection
 
 
 def _solver_available(solver):
@@ -44,21 +48,75 @@ def _new_bool(target, cutter, operation, solver, name="HF_Bool"):
     return mod
 
 
+def apply_modifier(context, obj, name):
+    """Apply one modifier by name (the single bpy.ops concession of this layer).
+    Raises RuntimeError with Blender's own reason. Needs single-user mesh data:
+    call `make_single_user` first."""
+    with context.temp_override(active_object=obj, object=obj):
+        bpy.ops.object.modifier_apply(modifier=name)
+
+
+def make_single_user(obj):
+    """Give `obj` its own copy of a mesh shared with other objects (Alt+D
+    duplicates) -- Blender refuses to apply modifiers to shared data. Returns
+    the shared mesh, so a failed operation can link it back, or None when the
+    data was already private."""
+    shared = obj.data
+    if shared.users - int(shared.use_fake_user) <= 1:
+        return None
+    obj.data = shared.copy()
+    return shared
+
+
+def relink_mesh(obj, mesh):
+    """Point `obj` back at `mesh` and drop the private copy it was using."""
+    private = obj.data
+    if private == mesh:
+        return
+    obj.data = mesh
+    if private.users == 0:
+        bpy.data.meshes.remove(private)
+
+
+def mesh_signature(mesh):
+    """Order-independent fingerprint of a mesh for core.boolcheck: (vertex
+    count, face count, per-axis position means + mean squares)."""
+    import numpy as np
+    n = len(mesh.vertices)
+    if n == 0:
+        return (0, len(mesh.polygons), (0.0,) * 6)
+    co = np.empty(n * 3, dtype=np.float32)
+    mesh.vertices.foreach_get("co", co)
+    co = co.reshape(n, 3).astype(np.float64)
+    stats = tuple(co.mean(axis=0)) + tuple((co * co).mean(axis=0))
+    return (n, len(mesh.polygons), tuple(float(x) for x in stats))
+
+
+def _bounds_overlap(a, b):
+    """Do the world bounding boxes of two objects overlap?"""
+    def box(ob):
+        return preview_cache.aabb(
+            [tuple(ob.matrix_world @ Vector(c)) for c in ob.bound_box])
+    return preview_cache.boxes_overlap(box(a), box(b))
+
+
 def apply_boolean(context, target, cutter, operation='DIFFERENCE', solver='EXACT'):
     """Destructive: add a modifier and apply it. The cutter is deleted by the
     caller. On failure only the just-added modifier is removed (matched by its
     exact name, not the "HF_Bool" prefix) so a doomed attempt never disturbs the
-    target's other modifiers, and the RuntimeError propagates to the fallback
-    chain."""
+    target's other modifiers, a shared mesh is linked back, and the RuntimeError
+    propagates to the fallback chain."""
+    shared = make_single_user(target)
     mod = _new_bool(target, cutter, operation, solver, name=_APPLY_MOD_NAME)
     name = mod.name  # Blender may auto-suffix if the name is already taken
     try:
-        with context.temp_override(active_object=target, object=target):
-            bpy.ops.object.modifier_apply(modifier=name)
+        apply_modifier(context, target, name)
     except RuntimeError:
         leftover = target.modifiers.get(name)
         if leftover is not None:
             target.modifiers.remove(leftover)
+        if shared is not None:
+            relink_mesh(target, shared)
         raise
 
 
@@ -80,26 +138,50 @@ def _dedupe(seq):
 
 
 def _apply_boolean_chain(context, target, cutter, operation, solvers):
-    """Try each solver in order until one applies. apply_boolean removes its own
-    half-added modifier when it raises, so a failed attempt leaves the target
-    exactly as it was. Returns the solver that succeeded, or None."""
-    for attempt in solvers:
-        try:
-            apply_boolean(context, target, cutter, operation, attempt)
-            return attempt
-        except RuntimeError:
-            continue
-    return None
+    """Try each solver in order until one gives a real result. A solver that
+    raises, wipes the whole mesh, or leaves it untouched although the cutter
+    reaches it is rolled back and the next one tried. Returns (solver, error):
+    the solver that succeeded or None, and why the last attempt was refused.
+
+    An untouched mesh is accepted once every solver agrees on it: the cutter's
+    box can overlap the target's without the volumes meeting."""
+    shared = make_single_user(target)
+    backup = target.data.copy()
+    before = mesh_signature(target.data)
+    used, untouched, error = None, None, ""
+    try:
+        for attempt in solvers:
+            try:
+                apply_boolean(context, target, cutter, operation, attempt)
+            except RuntimeError as ex:
+                error = str(ex).strip()
+                continue
+            verdict = boolcheck.classify(before, mesh_signature(target.data))
+            if verdict == boolcheck.OK or (
+                    verdict == boolcheck.UNCHANGED
+                    and not _bounds_overlap(target, cutter)):
+                used = attempt
+                break
+            if verdict == boolcheck.EMPTY:
+                error = "the result would be empty"
+            elif untouched is None:
+                untouched = attempt
+            geometry.restore_mesh(target, backup)
+    finally:
+        geometry.free_mesh(backup)
+        if shared is not None and used is None:
+            relink_mesh(target, shared)
+    return used or untouched, error
 
 
 def apply_boolean_fallback(context, target, cutter, operation='DIFFERENCE',
                            solver='EXACT'):
     """Destructive apply that retries with the FAST solver when the preferred one
-    raises -- boolean INSERTs / cutters on messy targets (robustness). Any
+    fails -- boolean INSERTs / cutters on messy targets (robustness). Any
     half-added modifier is cleaned up between attempts. Returns the solver string
     that succeeded, or None when both fail."""
     return _apply_boolean_chain(context, target, cutter, operation,
-                                _dedupe([solver, 'FAST']))
+                                _dedupe([solver, 'FAST']))[0]
 
 
 def recalc_normals(obj):
@@ -245,19 +327,25 @@ def robust_boolean(context, target, cutter, operation='DIFFERENCE',
     normals (it is disposable) may be rewritten."""
     start = choose_solver(target, solver, cutter=cutter)
     chain = _fallback_chain(start, solver)
-    used = _apply_boolean_chain(context, target, cutter, operation, chain)
+    used, _err = _apply_boolean_chain(context, target, cutter, operation, chain)
     if used is not None:
         return True, used, _solver_message(used, solver, start)
 
     recalc_normals(cutter)
-    used = _apply_boolean_chain(context, target, cutter, operation, chain)
+    used, err = _apply_boolean_chain(context, target, cutter, operation, chain)
     if used is not None:
         return True, used, "Cut done (after cutter normal repair, %s solver)" % used
 
-    detail = _health_summary(target) or "geometry the solver can't resolve"
-    return (False, None,
-            "Boolean failed on '%s' (%s). Try Mesh > Normals > Recalculate "
-            "Outside, or remove doubles, on the target." % (target.name, detail))
+    # Lead with what the mesh check found; otherwise pass on Blender's own reason
+    # (shape keys, an empty result...) instead of blaming healthy geometry.
+    broken = _health_summary(target)
+    if broken:
+        return (False, None,
+                "Boolean failed on '%s' (%s). Try Mesh > Normals > Recalculate "
+                "Outside, or remove doubles, on the target."
+                % (target.name, broken))
+    return (False, None, "Boolean failed on '%s': %s"
+            % (target.name, err or "geometry the solver can't resolve"))
 
 
 def duplicate_object(context, obj, name_suffix="_slice"):
@@ -274,11 +362,7 @@ CUTTER_COLLECTION = "Hardflow Cutters"
 
 def cutter_collection(context):
     """Get/create the collection that gathers non-destructive cutters."""
-    coll = bpy.data.collections.get(CUTTER_COLLECTION)
-    if coll is None:
-        coll = bpy.data.collections.new(CUTTER_COLLECTION)
-        context.scene.collection.children.link(coll)
-    return coll
+    return ensure_collection(context, CUTTER_COLLECTION)
 
 
 def stash_cutter(context, cutter, target):
@@ -303,13 +387,7 @@ HELPER_COLLECTION = "Hardflow Helpers"
 def helper_collection(context):
     """Get/create a hidden collection for internal helper objects (the normal
     source snapshots). Excluded from selection and hidden in render."""
-    coll = bpy.data.collections.get(HELPER_COLLECTION)
-    if coll is None:
-        coll = bpy.data.collections.new(HELPER_COLLECTION)
-        context.scene.collection.children.link(coll)
-        coll.hide_render = True
-        coll.hide_viewport = True
-    return coll
+    return ensure_collection(context, HELPER_COLLECTION, hidden=True)
 
 
 def has_normal_source(obj, name_suffix="_normals"):
@@ -344,7 +422,8 @@ def capture_normal_source(context, obj, name_suffix="_normals"):
     src.hide_render = True
     src.hide_select = True
     src.parent = obj
-    src.matrix_parent_inverse = obj.matrix_world.inverted_safe()
+    # The snapshot is in obj's local space, so it must sit exactly on obj.
+    src.matrix_parent_inverse = Matrix.Identity(4)
     return src
 
 

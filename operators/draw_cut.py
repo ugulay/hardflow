@@ -1,29 +1,29 @@
 # Main draw operator: draw a shape on screen, project to 3D, apply boolean.
 #
-# SHAPE: BOX / CIRCLE / POLY / NGON / SLOT / STAR / ARC
+# SHAPE: BOX / CIRCLE / POLY / NGON / SLOT / STAR / ARC / VENT
 # MODE: CUT / SLICE / MAKE / JOIN / INTERSECT / FACE / KNIFE
-# Shortcuts (inside modal):
-#   Left click    place point / start-finish shape
-#   Enter         close POLY and apply
-#   0-9 . (type)  lock the shape to an exact size (radius / extent / segment, m)
-#   Backspace     edit a typed size, else delete last POLY point
-#   Q/W/E/R/T/Y/U shape = BOX / CIRCLE / POLY / NGON / SLOT / STAR / ARC
-#   [ / ]         decrease / increase N-gon sides (ARC: sweep angle)
-#   Tab / Shift+Tab   cycle the mode (Cut/Slice/Make/Intersect/Face/Knife)
-#   X             toggle snap
-#   Right click / ESC  cancel
+#
+# The gesture has two steps: the outline on the drawing plane, then the depth
+# with the mouse (`_frozen` holds the finished outline meanwhile). A click without
+# moving cuts all the way through. A cut preset skips the first step: its outline
+# follows the cursor and one click places it.
+#
+# Every key is listed once, in ui/keys.py.
+import contextlib
 import math
 
 import bpy
 from bpy.types import Operator
-from bpy.props import BoolProperty, EnumProperty
+from bpy.props import BoolProperty, EnumProperty, StringProperty
 from mathutils import Vector
 
-from ..core import (raycast, geometry, boolean, grid, snap, decal_math, command,
-                    preview_cache, path)
+from ..core import (raycast, geometry, boolean, grid, snap, snapping, decal_math,
+                    command, preview_cache, path, cutshape, transform)
+from ..core.scene import ensure_collection
 from ..preferences import get_prefs
-from ..ui import draw as hud
-from . import base
+from ..translations import tr
+from ..ui import draw as hud, keys
+from . import base, cut_params, presets
 
 
 _SHAPES = [
@@ -68,6 +68,11 @@ _ORIENTS = [
     ('PROJECT', "Project", "Taper the cut along the camera rays (perspective)"),
 ]
 
+_SHAPE_NAMES = {s[0]: s[1] for s in _SHAPES}
+_MODE_NAMES = {m[0]: m[1] for m in _MODES}
+_PLANE_NAMES = {'VIEW': "View", 'SURFACE': "Surface", 'EDGES': "Edges",
+                'X': "X", 'Y': "Y", 'Z': "Z"}
+
 # Vertex/edge snap cursor colors live in ui.draw so every tool shares them.
 _SNAP_COLORS = hud.SNAP_COLORS
 
@@ -88,12 +93,43 @@ class HARDFLOW_OT_draw(Operator):
     )
     solver: EnumProperty(name="Solver", items=_SOLVERS, default='DEFAULT')
     orientation: EnumProperty(name="Orientation", items=_ORIENTS, default='FIXED')
+    preset: StringProperty(
+        name="Preset", description="Cut preset to place instead of drawing",
+        default="", options={'SKIP_SAVE'})
+
+    # Modes that extrude the outline into a volume, so they have a depth.
+    _VOLUME_MODES = ('CUT', 'SLICE', 'MAKE', 'JOIN', 'INTERSECT')
+    # Modes that need no mesh to work on.
+    _FREE_MODES = ('JOIN', 'FACE')
+
+    _LAST_DEPTH = 0.0     # class-level: the last explicit depth, for R
 
     @classmethod
     def poll(cls, context):
+        # No active mesh is fine: the drawing then becomes a new solid or face.
+        return context.mode in {'OBJECT', 'EDIT_MESH'}
+
+    @staticmethod
+    def _active_mesh(context):
         obj = context.active_object
-        return (obj is not None and obj.type == 'MESH'
-                and context.mode in {'OBJECT', 'EDIT_MESH'})
+        return obj if obj is not None and obj.type == 'MESH' else None
+
+    def _home(self, context):
+        """Where a plane goes without a picked face: through the active mesh's
+        origin, or through the 3D cursor when there is no mesh."""
+        obj = self._active_mesh(context)
+        if obj is not None:
+            return obj.matrix_world.translation
+        return context.scene.cursor.location.copy()
+
+    def _mode_order(self, context):
+        """The modes Tab steps through right now."""
+        order = [m[0] for m in _MODES]
+        if self._active_mesh(context) is None:
+            order = [m for m in order if m in self._FREE_MODES]
+        if self._frozen is not None:
+            order = [m for m in order if m in self._VOLUME_MODES]
+        return order
 
     # Live in-draw settings carried from one draw to the next *within this
     # Blender session* (the toolbar tool stays armed, so every cut would
@@ -132,6 +168,20 @@ class HARDFLOW_OT_draw(Operator):
         prefs = get_prefs(context)
         if self.use_scene_mode:          # launched from the toolbar tool
             self.mode = getattr(context.scene, "hardflow_draw_mode", self.mode)
+        if self._active_mesh(context) is None and self.mode not in self._FREE_MODES:
+            self.mode = 'JOIN'
+            self.report({'INFO'}, tr("No active mesh: drawing a new solid"))
+        stamp = None
+        if self.preset:
+            stamp = presets.recipe(context, self.preset)
+            if stamp is None:
+                self.report({'WARNING'}, tr("Cut preset not found"))
+                return {'CANCELLED'}
+            if context.mode != 'OBJECT':
+                self.report({'WARNING'}, tr("Presets are placed in Object Mode"))
+                return {'CANCELLED'}
+            if self.mode not in self._VOLUME_MODES:
+                self.mode = 'CUT'
         self.edit = context.mode == 'EDIT_MESH'  # draw into the active edit-mesh
         self.snap = prefs.snap_enabled
         self.geo = prefs.geo_snap        # vertex/edge snap (overrides grid)
@@ -158,16 +208,23 @@ class HARDFLOW_OT_draw(Operator):
         self._live_gate = preview_cache.PreviewGate(prefs.grid_world * 0.1)
         self._live_targets = None  # last target set the gate accepted (id set)
         self.grid_size = prefs.grid_world  # live grid spacing (Ctrl+Wheel adjusts)
-        self.depth = 0.0          # explicit cutter depth (0 = auto pierce); PgUp/Dn
+        self.depth = 0.0          # explicit cutter depth (0 = auto pierce)
+        self._depth_side = 0      # side of the plane a drag chose (0 = both)
+        self._depth_set = False   # PgUp/PgDn already set the depth: skip the step
+        self._depth_from = (0, 0)  # screen point a depth drag is measured from
+        self._depth_view = None   # view the drag was anchored in
+        self._frozen = None       # finished outline (recipe) while setting depth
+        self._stamping = stamp is not None   # placing a preset
         self.points = []          # confirmed screen points (current view)
         self.world_points = []    # anchored 3D point per click; keeps a fixed
         #                           plane's shape locked in space when the view
         #                           changes mid-draw (parallel to self.points)
         # Per-session journal for the placement clicks (screen + world lists move
         # together as one PlacePointCommand macro), so Backspace = undo() and the
-        # reset keys = clear(). Same command vocabulary as face_tool / hardflow_mode.
+        # reset keys = clear(). Same command vocabulary as face_tool.
         self._commands = command.CommandManager()
         self.cursor = (0, 0)      # current (snapped) mouse point
+        self._mouse_px = (event.mouse_region_x, event.mouse_region_y)
         self.typed = ""           # numeric size buffer: type an exact dimension
         self._raw_cursor = (0, 0)  # snapped cursor before any typed-size lock
         self._snap_hit = None     # (screen_point, kind) -- for visual marker
@@ -188,7 +245,27 @@ class HARDFLOW_OT_draw(Operator):
         # preference seeding above and before the EDGES auto-detect below, so an
         # explicit edge selection still wins.
         if prefs.draw_remember_session:
+            explicit = {k: getattr(self, k) for k in ('shape', 'orientation')
+                        if self.properties.is_property_set(k)}
             self._apply_session(self)
+            # A button that names a shape means that shape, not the last one.
+            for k, v in explicit.items():
+                setattr(self, k, v)
+        if self.use_scene_mode:      # the tool header's shape and plane
+            scene = context.scene
+            self.shape = getattr(scene, "hardflow_draw_shape", self.shape)
+            plane = getattr(scene, "hardflow_draw_plane", 'AUTO')
+            if plane != 'AUTO':
+                self.plane = plane
+        # With the mouse setting it, a depth never carries over by itself: R
+        # brings the last one back.
+        if prefs.depth_by_mouse:
+            self.depth = 0.0
+        if stamp is not None:
+            self._start_stamp(context, stamp)
+        else:                        # a key pressed before the mouse moves
+            self.cursor = self._raw_cursor = self._snap_screen(
+                context, self._mouse_px)
 
         # Edge-grid workflow: if you enter with edge(s) selected in Edit Mode,
         # start on the EDGES plane (grid laid on the selection).
@@ -204,7 +281,7 @@ class HARDFLOW_OT_draw(Operator):
         # set only by the tool keymap, so a pie / menu / panel button -- whose
         # invoking click happens over the menu, not the model -- never seeds.
         if (self.use_scene_mode and event.type == 'LEFTMOUSE'
-                and event.value == 'PRESS'):
+                and event.value == 'PRESS' and stamp is None):
             press_px = (event.mouse_region_x, event.mouse_region_y)
             self._raw_cursor = self._snap_screen(context, press_px)
             self._apply_numeric(context)         # -> self.cursor
@@ -223,8 +300,8 @@ class HARDFLOW_OT_draw(Operator):
         # Native status-bar hint (mirrors the premium bar for discoverability).
         try:
             context.workspace.status_text_set(
-                "Draw Cut    LMB place    Tab mode    Q/W/E/R/T/Y/U/I shape  "
-                "  type exact size    Enter apply    Esc cancel")
+                tr("Draw    LMB place    Tab operation    Q-I shape    "
+                   "0-9 exact size    F1 all keys    Esc cancel"))
         except Exception:
             pass
         return {'RUNNING_MODAL'}
@@ -251,6 +328,18 @@ class HARDFLOW_OT_draw(Operator):
         # Re-anchor placed points to the current view before doing anything, so an
         # orbit/zoom on a fixed plane leaves the shape where it was drawn.
         self._sync_points_from_world(context)
+
+        self._mouse_px = (event.mouse_region_x, event.mouse_region_y)
+        if event.type == 'F1' and event.value == 'PRESS':
+            hud.toggle_keys()
+            return {'RUNNING_MODAL'}
+        if self._frozen is not None:
+            result = (self._modal_stamp if self._stamping
+                      else self._modal_depth)(context, event)
+            if result is not None:
+                if 'RUNNING_MODAL' in result:
+                    self._update_preview(context)
+                return result
 
         if event.type == 'MOUSEMOVE':
             # Ctrl held = force incremental grid snap for this move even when the
@@ -293,7 +382,7 @@ class HARDFLOW_OT_draw(Operator):
             self._press_px = (event.mouse_region_x, event.mouse_region_y)
             # BOX / CIRCLE / NGON finish on the second click; POLY keeps going.
             if self.shape != 'POLY' and len(self.points) >= 2:
-                return self._commit(context)
+                return self._finish_shape(context, event)
 
         # Press-drag-release: one gesture draws the shape, which is the first
         # muscle memory a BoxCutter/Fluent user brings -- the press placed the
@@ -309,23 +398,23 @@ class HARDFLOW_OT_draw(Operator):
             self._press_px = None            # the button is up either way
             if finish:
                 self._place_point(context, self.cursor)
-                return self._commit(context)
+                return self._finish_shape(context, event)
 
         # Double-click closes an in-progress polyline (parity with Blender's
         # native Polyline Trim finish). The triggering second press already
         # placed the final point, so just close on >=3 points.
         elif event.type == 'LEFTMOUSE' and event.value == 'DOUBLE_CLICK':
             if self.shape == 'POLY' and len(self.points) >= 3:
-                return self._commit(context)
+                return self._finish_shape(context, event)
 
         elif event.type in {'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
             if self.shape == 'POLY' and len(self.points) >= 3:
-                return self._commit(context)
+                return self._finish_shape(context, event)
 
         # Z: close the in-progress polygon immediately (quick-close).
         elif event.type == 'Z' and event.value == 'PRESS':
             if self.shape == 'POLY' and len(self.points) >= 3:
-                return self._commit(context)
+                return self._finish_shape(context, event)
 
         elif event.type == 'BACK_SPACE' and event.value == 'PRESS':
             if self.typed:                 # editing a typed size? trim it
@@ -333,6 +422,13 @@ class HARDFLOW_OT_draw(Operator):
                 self._apply_numeric(context)
             elif self.points:
                 self._commands.undo()   # pops the screen + world point together
+
+        # Numeric size entry: type a distance to lock the shape's size (radius /
+        # extent / segment length) in the scene's unit, along the cursor
+        # direction. Before the letter keys: after a number, M is the start of
+        # "mm", not the mirror.
+        elif self._type_key(event):
+            self._apply_numeric(context)
 
         elif event.type in {'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I'} \
                 and event.value == 'PRESS':
@@ -343,56 +439,32 @@ class HARDFLOW_OT_draw(Operator):
             self.world_points = []
             self._commands.clear()   # drop the half-drawn shape's journal
             self.typed = ""
+            self._publish(context)
 
         elif (event.type in {'LEFT_BRACKET', 'RIGHT_BRACKET'}
               and event.value == 'PRESS'):
-            step = 1 if event.type == 'RIGHT_BRACKET' else -1
-            # On ARC the bracket keys grow / shrink the sector sweep (15deg steps,
-            # clamped to a full turn); on VENT they set the slat count (down to a
-            # single slot); for the other shapes the side / point / cap-segment
-            # count.
-            if self.shape == 'ARC':
-                self.arc_sweep = max(math.radians(15),
-                                     min(math.tau,
-                                         self.arc_sweep + step * math.radians(15)))
-            elif self.shape == 'VENT':
-                self.sides = max(1, min(64, self.sides + step))
-            else:
-                self.sides = max(3, min(64, self.sides + step))
+            self._step_sides(1 if event.type == 'RIGHT_BRACKET' else -1)
 
-        # Tab / Shift+Tab cycle the boolean mode (the number row now types an
-        # exact size -- precision entry).
+        # The bracket keys sit behind AltGr on many layouts: Shift+Wheel too.
+        elif (event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE'} and event.shift
+              and not event.ctrl and event.value == 'PRESS'):
+            self._step_sides(1 if event.type == 'WHEELUPMOUSE' else -1)
+
+        # Tab / Shift+Tab cycle the boolean mode.
         elif event.type == 'TAB' and event.value == 'PRESS':
-            order = [m[0] for m in _MODES]
-            step = -1 if event.shift else 1
-            self.mode = order[(order.index(self.mode) + step) % len(order)]
+            self._cycle_mode(context, -1 if event.shift else 1)
             self.typed = ""
 
-        # Numeric size entry: type a distance to lock the shape's size (radius /
-        # extent / segment length) in plane metres, along the cursor direction.
-        elif event.type in self._DIGIT_KEYS and event.value == 'PRESS':
-            self.typed += self._DIGIT_KEYS[event.type]
-            self._apply_numeric(context)
-
         # --- in-draw operations (v1.4) -----------------------------------
-        elif event.type in {'MINUS', 'EQUAL'} and event.value == 'PRESS':
+        elif (event.type in {'MINUS', 'EQUAL', 'NUMPAD_MINUS', 'NUMPAD_PLUS'}
+              and event.value == 'PRESS'):
             step = self.grid_size
-            self.inset += step if event.type == 'EQUAL' else -step
+            grow = event.type in {'EQUAL', 'NUMPAD_PLUS'}
+            self.inset += step if grow else -step
 
-        elif event.type in {'COMMA', 'PERIOD', 'NUMPAD_PERIOD'} \
-                and event.value == 'PRESS':
-            # A '.' while typing a number is the decimal point; otherwise (and for
-            # ',') it nudges the in-plane shape rotation.
-            if (event.type in {'PERIOD', 'NUMPAD_PERIOD'} and self.typed
-                    and '.' not in self.typed):
-                self.typed += '.'
-                self._apply_numeric(context)
-            elif event.type == 'NUMPAD_PERIOD' and not self.typed:
-                self.typed = "0."
-                self._apply_numeric(context)
-            else:
-                step = math.radians(get_prefs(context).angle_step)
-                self.rotation += step if event.type == 'PERIOD' else -step
+        elif event.type in {'COMMA', 'PERIOD'} and event.value == 'PRESS':
+            step = math.radians(get_prefs(context).angle_step)
+            self.rotation += step if event.type == 'PERIOD' else -step
 
         elif event.type == 'A' and event.value == 'PRESS':
             self.array_count = self.array_count % 6 + 1  # cycle 1..6
@@ -472,6 +544,7 @@ class HARDFLOW_OT_draw(Operator):
                 self._edges_basis = None    # re-read the selected edges for EDGES
                 self._forced_main_key = None  # drop the Ctrl+Click main-edge pick
                 self.grid_origin = None     # the old origin is off the new plane
+                self._publish(context)
 
         elif event.type in {'RIGHTMOUSE', 'ESC'} and event.value == 'PRESS':
             self._cleanup(context)
@@ -486,9 +559,8 @@ class HARDFLOW_OT_draw(Operator):
         elif event.type in {'PAGE_UP', 'PAGE_DOWN'} and event.value == 'PRESS':
             # Depth steps by one grid cell; Shift = a fine 1/10-cell step for
             # measured, incremental depth control.
-            step = self.grid_size * (0.1 if event.shift else 1.0)
-            self.depth = max(0.0, self.depth
-                             + (step if event.type == 'PAGE_UP' else -step))
+            self._step_depth(event)
+            self._depth_set = self.depth > 1e-6
 
         # Allow viewport navigation while drawing (orbit/zoom/pan).
         elif event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
@@ -497,6 +569,239 @@ class HARDFLOW_OT_draw(Operator):
 
         self._update_preview(context)
         return {'RUNNING_MODAL'}
+
+    def _step_sides(self, step):
+        """[ ] / Shift+Wheel: the sector sweep on ARC (15 degree steps), the slat
+        count on VENT, the side / point / cap-segment count otherwise."""
+        if self.shape == 'ARC':
+            self.arc_sweep = max(math.radians(15), min(
+                math.tau, self.arc_sweep + step * math.radians(15)))
+        elif self.shape == 'VENT':
+            self.sides = max(1, min(64, self.sides + step))
+        else:
+            self.sides = max(3, min(64, self.sides + step))
+
+    def _step_depth(self, event):
+        """PgUp / PgDn: one grid cell, or a tenth of one with Shift."""
+        step = self.grid_size * (0.1 if event.shift else 1.0)
+        self.depth = max(0.0, self.depth
+                         + (step if event.type == 'PAGE_UP' else -step))
+
+    def _cycle_mode(self, context, step):
+        order = self._mode_order(context)
+        i = order.index(self.mode) if self.mode in order else 0
+        self.mode = order[(i + step) % len(order)]
+        self._publish(context)
+
+    def _publish(self, context):
+        """Write the shape, plane and mode back to the scene when the toolbar tool
+        runs this draw, so its header shows what the keys chose and the next cut
+        starts from it."""
+        if not self.use_scene_mode:
+            return
+        scene = context.scene
+        values = {"hardflow_draw_shape": self.shape,
+                  "hardflow_draw_plane": self.plane}
+        if self._active_mesh(context) is not None and self.mode != 'FACE':
+            values["hardflow_draw_mode"] = self.mode
+        for name, value in values.items():
+            if hasattr(scene, name) and getattr(scene, name) != value:
+                setattr(scene, name, value)
+
+    # --- depth step: the outline is done, the mouse sets how deep --------
+
+    def _wants_depth(self, context):
+        """Does this shape go through the depth step? Not when it has no depth,
+        when PgUp/PgDn already set one, or for a perspective cut, whose taper is
+        anchored on the plane."""
+        return (get_prefs(context).depth_by_mouse and not self.edit
+                and not self._depth_set and self.mode in self._VOLUME_MODES
+                and self.orientation == 'FIXED')
+
+    def _finish_shape(self, context, event):
+        """The outline is closed: go on to its depth, or cut right away."""
+        if not self._wants_depth(context):
+            return self._commit(context)
+        pts = (list(self.points) if self.shape == 'POLY'
+               else self._shape_screen_points(context))
+        bad = len(pts) < 3 or (self.shape == 'POLY'
+                               and grid.is_self_intersecting(pts))
+        recipe = None if bad else self._plane_recipe(context, pts)
+        if recipe is None:
+            return self._commit(context)     # reports what is wrong
+        self._frozen = recipe
+        self.typed = ""
+        self._snap_hit = None
+        self._press_px = None
+        self._depth_from = (event.mouse_region_x, event.mouse_region_y)
+        self._depth_view = self._view_key(context)
+        self._update_preview(context)
+        return {'RUNNING_MODAL'}
+
+    @staticmethod
+    def _view_key(context):
+        return tuple(round(c, 6)
+                     for row in context.region_data.perspective_matrix for c in row)
+
+    def _depth_axis_px(self, context):
+        """(screen vector of one unit along the depth axis, pixels one unit takes
+        across the view), measured at the middle of the outline."""
+        region, rv3d = context.region, context.region_data
+        origin, right, up, normal = (Vector(v) for v in self._frozen['basis'])
+        u, v = grid.centroid(self._frozen['outline'])
+        mid = raycast.plane_uv_to_world(u, v, origin, right, up)
+        side, _up = raycast.view_right_up(rv3d)
+        unit = max(1e-6, rv3d.view_distance * 0.01)
+        c, a, s = (raycast.world_to_screen(region, rv3d, p)
+                   for p in (mid, mid + normal * unit, mid + side * unit))
+        if c is None or a is None or s is None:
+            return (0.0, 0.0), 0.0
+        return ((a[0] - c[0]) / unit, (a[1] - c[1]) / unit), (s - c).length / unit
+
+    def _hold_depth(self, context, px):
+        """Measure the drag from a point that makes the cursor at `px` mean the
+        current depth: after a key set it, or after the view changed under it."""
+        axis, side = self._depth_axis_px(context)
+        if abs(axis[0]) + abs(axis[1]) >= 0.25 * side:
+            d = self.depth * (self._depth_side or 1)
+            self._depth_from = (px[0] - axis[0] * d, px[1] - axis[1] * d)
+        else:
+            self._depth_from = (px[0] - side * self.depth, px[1])
+        self._depth_view = self._view_key(context)
+
+    def _drag_depth(self, context, px, force_grid=False):
+        """Set the depth from the cursor. Still at the start = straight through;
+        once moved it is at least one snap step, so it never flips back."""
+        if self._view_key(context) != self._depth_view:
+            self._hold_depth(context, px)
+            return
+        axis, side = self._depth_axis_px(context)
+        delta = (px[0] - self._depth_from[0], px[1] - self._depth_from[1])
+        value, way = transform.drag_depth(delta, axis, side, self._DRAG_GATE_PX)
+        if value > 0.0:
+            step = self.grid_size if (self.snap or force_grid) else 0.0
+            if step:
+                value = max(step, grid.snap_scalar(value, step, True))
+            value = max(value, 1e-5)
+        self.depth, self._depth_side = value, way
+
+    # Keys that work the same in the depth step as while drawing the outline.
+    _DEPTH_KEYS = {'A', 'D', 'M', 'B', 'C', 'J', 'N', 'MINUS', 'EQUAL',
+                   'NUMPAD_MINUS', 'NUMPAD_PLUS', 'COMMA', 'PERIOD',
+                   'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
+                   'TRACKPADPAN', 'TRACKPADZOOM', 'RIGHTMOUSE', 'ESC'}
+
+    def _modal_depth(self, context, event):
+        """One event of the depth step. None = let `_modal` handle the key."""
+        px = (event.mouse_region_x, event.mouse_region_y)
+        running = {'RUNNING_MODAL'}
+        if event.type == 'MOUSEMOVE':
+            if not self.typed:        # a typed depth stays put
+                self._drag_depth(context, px, event.ctrl)
+            return running
+        if event.type == 'LEFTMOUSE':
+            if event.value in {'PRESS', 'DOUBLE_CLICK'}:
+                return self._commit(context)
+            return running
+        if event.value != 'PRESS':
+            return None if event.type in self._DEPTH_KEYS else running
+        if event.type in {'RET', 'NUMPAD_ENTER'}:
+            return self._commit(context)
+        if event.type == 'BACK_SPACE' and self.typed:
+            self.typed = self.typed[:-1]
+            self._apply_typed_depth()
+        elif event.type == 'BACK_SPACE':
+            self._reopen_shape()
+        elif self._type_key(event):
+            self._apply_typed_depth()
+        elif event.type == 'T':
+            self.depth, self._depth_side = 0.0, 0
+            return self._commit(context)
+        elif event.type == 'R':
+            if HARDFLOW_OT_draw._LAST_DEPTH > 0.0:
+                self.typed = ""
+                self.depth = HARDFLOW_OT_draw._LAST_DEPTH
+                self._hold_depth(context, px)
+        elif event.type == 'X':
+            self.snap = not self.snap
+        elif event.type == 'TAB':
+            self._cycle_mode(context, -1 if event.shift else 1)
+        elif event.type in {'PAGE_UP', 'PAGE_DOWN'}:
+            self.typed = ""
+            self._step_depth(event)
+            self._hold_depth(context, px)
+        elif event.type in self._DEPTH_KEYS:
+            return None
+        return running
+
+    def _apply_typed_depth(self):
+        value = self._numeric_value()
+        if value is not None:
+            self.depth = value
+
+    def _reopen_shape(self):
+        """Back from the depth to the outline, minus its last point."""
+        self._frozen = None
+        self.depth, self._depth_side = 0.0, 0
+        if self.points:
+            self._commands.undo()
+
+    # --- preset: an outline that follows the cursor ----------------------
+
+    def _start_stamp(self, context, recipe):
+        """Take the preset's values and start with it under the cursor."""
+        self.shape = recipe['shape']
+        self.plane = 'SURFACE'
+        self.orientation = 'FIXED'
+        for key in ('rotation', 'inset', 'array_count', 'array_axis', 'depth'):
+            setattr(self, key, recipe[key])
+        self.cutter_bevel = bool(recipe['chamfer'])
+        self.mirror_axis = ''
+        self._frozen = recipe
+        self.cursor = self._mouse_px
+        self._move_stamp(context)
+
+    def _move_stamp(self, context):
+        region, rv3d = context.region, context.region_data
+        origin, right, up, normal = self._plane_basis(context)
+        at = raycast.ray_to_plane(region, rv3d, self.cursor, origin, normal)
+        if at is not None:
+            self._frozen = dict(self._frozen, basis=tuple(
+                tuple(v) for v in (at, right, up, normal)))
+
+    def _modal_stamp(self, context, event):
+        """One event while a preset is placed. None = `_modal` handles it."""
+        if event.type == 'MOUSEMOVE':
+            with (self._live_cmd.paused(context) if self._live_cmd is not None
+                  else contextlib.nullcontext()):
+                self.cursor = self._snap_screen(
+                    context, (event.mouse_region_x, event.mouse_region_y),
+                    force_grid=event.ctrl)
+                self._move_stamp(context)
+            return {'RUNNING_MODAL'}
+        if event.type == 'LEFTMOUSE':
+            if event.value in {'PRESS', 'DOUBLE_CLICK'}:
+                return self._commit(context)
+            return {'RUNNING_MODAL'}
+        if (event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE'} and event.ctrl
+                and event.value == 'PRESS'):
+            factor = 1.1 if event.type == 'WHEELUPMOUSE' else 1.0 / 1.1
+            self._frozen = presets.scaled(self._frozen, factor)
+            self.depth *= factor
+            self.inset *= factor
+            return {'RUNNING_MODAL'}
+        if event.value == 'PRESS':
+            if event.type in {'RET', 'NUMPAD_ENTER'}:
+                return self._commit(context)
+            if event.type in {'X', 'V'}:
+                return None
+            if event.type == 'TAB':
+                self._cycle_mode(context, -1 if event.shift else 1)
+                return {'RUNNING_MODAL'}
+            if event.type in {'PAGE_UP', 'PAGE_DOWN'}:
+                self._step_depth(event)
+                return {'RUNNING_MODAL'}
+        return None if event.type in self._DEPTH_KEYS else {'RUNNING_MODAL'}
 
     # --- world-scale snap (v0.2) ----------------------------------------
 
@@ -510,8 +815,7 @@ class HARDFLOW_OT_draw(Operator):
     }
 
     def _view_basis(self, context):
-        origin = context.active_object.matrix_world.translation
-        return raycast.view_basis(context.region_data, origin)
+        return raycast.view_basis(context.region_data, self._home(context))
 
     def _surface_basis_at(self, context, screen_co):
         """Construction basis aligned to the face under screen_co (delegates to
@@ -634,8 +938,7 @@ class HARDFLOW_OT_draw(Operator):
         else:
             self._surface_miss = False
             right, up, normal = self._AXIS_BASIS[self.plane]
-            origin = context.active_object.matrix_world.translation
-            basis = (origin, right, up, normal)
+            basis = (self._home(context), right, up, normal)
         basis = self._apply_spin(basis)
         # H 'move grid origin': re-anchor the lattice to a chosen on-plane point
         # (kept coplanar by capture + cleared on plane change). VIEW tracks the
@@ -727,7 +1030,6 @@ class HARDFLOW_OT_draw(Operator):
 
         # 2) world-scale grid snap
         if self.snap or force_grid:
-            prefs = get_prefs(context)
             region, rv3d = context.region, context.region_data
             origin, right, up, normal = self._plane_basis(context)
             p3d = raycast.ray_to_plane(region, rv3d, screen_co, origin, normal)
@@ -757,14 +1059,28 @@ class HARDFLOW_OT_draw(Operator):
         'NUMPAD_8': '8', 'NUMPAD_9': '9',
     }
 
+    def _type_key(self, event):
+        """Append a digit, a decimal point or a unit letter to the typed number.
+        Returns True when the key was used."""
+        if event.value != 'PRESS' or event.ctrl or event.alt:
+            return False
+        char = self._DIGIT_KEYS.get(event.type)
+        if char is None and event.type == 'NUMPAD_PERIOD' and not self.typed:
+            char = "0."
+        elif char is None and event.type in {'PERIOD', 'NUMPAD_PERIOD'}:
+            char = hud.typed_char(self.typed, '.')
+        elif char is None:
+            char = hud.typed_char(self.typed, event.unicode)
+        if not char:
+            return False
+        self.typed += char
+        return True
+
     def _numeric_value(self):
-        """The positive metre value currently typed, or None for an empty /
-        partial / non-positive entry."""
-        try:
-            v = float(self.typed)
-        except ValueError:
-            return None
-        return v if v > 0.0 else None
+        """The positive length currently typed, or None for an empty / partial /
+        non-positive entry."""
+        v = hud.parse_length(self.typed)
+        return v if v is not None and v > 0.0 else None
 
     def _apply_numeric(self, context):
         """Lock self.cursor so the drawn shape's size (anchor -> cursor) equals
@@ -792,66 +1108,23 @@ class HARDFLOW_OT_draw(Operator):
 
     # --- vertex / edge snap (v0.2) --------------------------------------
 
-    # On very dense meshes projecting every vertex on each mouse move is
-    # expensive; above this threshold geometry snap turns off.
-    _GEO_MAX_VERTS = 20000
-
     def _collect_snap_geometry(self, context):
-        """Collect the target's world-space vertex / edge-midpoint / edge lists
-        once (the object does not move during the modal). _geo_enabled only
-        means 'is the mesh light enough for snap'; toggling is via self.geo."""
-        obj = context.active_object
-        mw = obj.matrix_world
-        # Read the live edit-mesh in Edit Mode (unapplied), object data otherwise.
-        if self.edit:
-            import bmesh
-            bm = bmesh.from_edit_mesh(obj.data)
-            verts = [mw @ v.co for v in bm.verts]
-            edges = [(e.verts[0].index, e.verts[1].index) for e in bm.edges]
-        else:
-            me = obj.data
-            verts = [mw @ v.co for v in me.vertices]
-            edges = [tuple(e.vertices) for e in me.edges]
-        self._geo_enabled = len(verts) <= self._GEO_MAX_VERTS
-        self._geo_verts = []
-        self._geo_mids = []
-        self._geo_edges = []
-        if not self._geo_enabled:
-            if self.geo:
-                self.report({'INFO'}, "Vertex snap: mesh too dense, disabled")
-            return
-        self._geo_verts = verts
-        for i, j in edges:
-            self._geo_edges.append((i, j))
-            self._geo_mids.append((self._geo_verts[i] + self._geo_verts[j]) * 0.5)
+        """Gather the snap targets once (nothing moves during the modal)."""
+        self._geo = snapping.collect_geo(context, get_prefs(context).snap_target)
+        self._geo_enabled = self._geo.enabled
+        if (self.geo and not self._geo.enabled
+                and self._active_mesh(context) is not None):
+            self.report({'INFO'}, tr("Vertex snap: mesh too dense, disabled"))
 
     def _geo_snap(self, context, screen_co):
-        """Nearest vertex/midpoint/edge screen point to the cursor, disambiguated
-        so the *geometrically closest* target wins (vertex priority only breaks
-        near-ties). Returns ((x, y), kind) ('VERT'/'MID'/'EDGE') or None."""
-        prefs = get_prefs(context)
+        """Nearest vertex / midpoint / edge to the cursor as ((x, y), kind)."""
         region, rv3d = context.region, context.region_data
-        thr = prefs.snap_pixels
-
-        def to_screen(world_pts):
-            out = []
-            for w in world_pts:
-                s = raycast.world_to_screen(region, rv3d, w)
-                out.append((s[0], s[1]) if s is not None else None)
-            return out
-
-        vscr = to_screen(self._geo_verts)
-        segs = [(vscr[i], vscr[j]) for (i, j) in self._geo_edges]
-        candidates = [
-            ('VERT', snap.nearest_point(screen_co, vscr, thr)),
-            ('MID', snap.nearest_point(screen_co, to_screen(self._geo_mids), thr)),
-            ('EDGE', snap.nearest_on_segments(screen_co, segs, thr)),
-        ]
-        best = snap.resolve_snap(candidates)
-        if best is None:
+        hit = snapping.geo_snap_3d(region, rv3d, screen_co, self._geo,
+                                   get_prefs(context).snap_pixels)
+        if hit is None:
             return None
-        kind, hit = best
-        return (hit[1], kind)
+        s = raycast.world_to_screen(region, rv3d, hit[0])
+        return ((s[0], s[1]), hit[1]) if s is not None else None
 
     def _grid_screen_verts(self, context):
         """Convert the visible world grid into a screen-space LINES vertex list."""
@@ -881,26 +1154,15 @@ class HARDFLOW_OT_draw(Operator):
     # --- visual feedback ------------------------------------------------
 
     def _shape_corners(self, a, b):
-        """The two-point shape (BOX/CIRCLE/NGON) corners from diagonal/center a
-        and edge b, in whatever 2D space a and b live in (screen pixels or plane
-        u,v meters). POLY is handled by the caller."""
-        if self.shape == 'BOX':
-            return grid.box_points(a, b)
-        if self.shape == 'CIRCLE':
-            return grid.circle_points(a, b)
-        if self.shape == 'NGON':
-            return grid.ngon_points(a, b, self.sides)
-        if self.shape == 'SLOT':
-            return grid.slot_points(a, b, self.sides)
-        if self.shape == 'STAR':
-            return grid.star_points(a, b, self.sides)
-        if self.shape == 'ARC':
-            return grid.arc_points(a, b, self.sides, self.arc_sweep)
-        if self.shape == 'VENT':
-            # The 2D outline is the outer rectangle; the slat expansion happens
-            # in _processed_corner_sets, so the 3D cage shows the real slots.
-            return grid.box_points(a, b)
-        return []
+        """The two-point shape corners from diagonal/center a and edge b, in
+        whatever 2D space a and b live in (screen pixels or plane u,v meters).
+        POLY is handled by the caller."""
+        return cutshape.shape_points(self.shape, a, b, self._shape_sides(),
+                                     self.arc_sweep)
+
+    def _shape_sides(self):
+        """A circle is always smooth; [ ] only changes the sided shapes."""
+        return cutshape.CIRCLE_SEGMENTS if self.shape == 'CIRCLE' else self.sides
 
     def _shape_screen_points(self, context):
         if self.shape == 'POLY':
@@ -949,21 +1211,27 @@ class HARDFLOW_OT_draw(Operator):
         region = context.region
         self._sync_points_from_world(context)  # keep a fixed-plane shape anchored
 
-        if self.snap:
+        if self.snap and self._frozen is None:
             hud.draw_grid(self._grid_screen_verts(context),
                           tuple(prefs.grid_color))
 
         # Dynamic alignment guides: light up a full-span dashed line whenever the
         # live cursor is square (same screen X or Y) with a placed point -- the
         # BoxCutter-style hint that the next corner lines up with an earlier one.
-        if self.points and self.cursor is not None:
+        if self.points and self.cursor is not None and self._frozen is None:
             hud.draw_alignment_guides(region, self.points, self.cursor)
 
-        pts = self._shape_screen_points(context)
-        closed = self.shape != 'POLY' or len(self.points) >= 2
         width = prefs.line_width * context.preferences.system.ui_scale
-        hud.draw_shape(pts, tuple(prefs.line_color), closed=closed, width=width)
-        hud.draw_points(self.points, tuple(prefs.line_color))
+        if self._frozen is not None:
+            for loop in self._frozen_screen_loops(context):
+                hud.draw_shape(loop, tuple(prefs.line_color), closed=True,
+                               width=width)
+        else:
+            pts = self._shape_screen_points(context)
+            closed = self.shape != 'POLY' or len(self.points) >= 2
+            hud.draw_shape(pts, tuple(prefs.line_color), closed=closed,
+                           width=width)
+            hud.draw_points(self.points, tuple(prefs.line_color))
 
         # if vertex/edge snap caught, mark the cursor with the premium ring + dot
         # marker, colored by its kind (shared with every other draw tool).
@@ -973,82 +1241,100 @@ class HARDFLOW_OT_draw(Operator):
             hud.draw_snap_marker(point, color=col)
 
         accent = tuple(prefs.line_color)[:3] + (1.0,)
-        dim = (0.72, 0.72, 0.72, 1.0)
-        plane_label = self.plane
-        if self.plane == 'SURFACE' and self._surface_miss:
-            plane_label = "SURFACE (no face -> VIEW)"
-        elif self.plane == 'EDGES':
-            plane_label = "EDGES (Ctrl+Click = set main)"
-        status = (
-            f"Shape {self.shape}    Mode {self.mode}    Plane {plane_label}"
-            f"        Snap {'ON' if self.snap else 'OFF'}"
-            f"    Geo {'ON' if self.geo else 'OFF'}"
-            f"    ND {'ON' if self.nd else 'OFF'}"
-        )
-        # The common toggles/cycles now live in the bottom shortcut bar; the HUD
-        # keeps the status plus one compact line for the less-frequent keys.
-        lines = [
-            status,
-            ("Q/W/E/R/T/Y/U/I shape    type = exact size    < > plane    "
-             "Shift+< > rotate    Ctrl=snap grid    Ctrl+Wheel grid    "
-             "PgUp/Dn depth (Shift fine)    H origin    G stamp    "
-             "Ctrl+S save", dim),
-        ]
-        # Surface the in-draw operation state only when something is active.
-        bits = []
-        if abs(self.inset) > 1e-9:
-            bits.append("inset %.3f m" % self.inset)
-        if abs(self.rotation) > 1e-9:
-            bits.append("rot %.0f°" % math.degrees(self.rotation))
-        if self.array_count > 1:
-            bits.append("array x%d %s" % (self.array_count, self.array_axis))
-        if self.mirror_axis:
-            bits.append("mirror %s" % self.mirror_axis)
-        if abs(self.plane_spin) > 1e-9:
-            bits.append("grid spin %.0f°" % math.degrees(self.plane_spin))
-        if self._forced_main_key is not None:
-            bits.append("main edge set")
-        if self.grid_origin is not None:
-            bits.append("grid origin set")
-        if self.bevel_cut:
-            bits.append("bevel-on-cut")
-        if self.cutter_bevel:
-            bits.append("cutter bevel")
-        if self.live_bool:
-            bits.append("live boolean")
-        if self.orientation == 'PROJECT':
-            bits.append("project")
-        if self.depth > 1e-6:
-            bits.append("depth %.3f m" % self.depth)
-        bits.append("grid %.3f m" % self.grid_size)
-        if self.typed:
-            bits.insert(0, "size %s m (typing)" % self.typed)
-        if bits:
-            lines.insert(1, ("   ".join(bits), accent))
-        measure = self._measure(context)
+        lines = [self._status_line()]
+        active = self._active_settings()
+        if active:
+            lines.append(("   ".join(active), accent))
+        measure = (self._depth_label() if self._frozen is not None
+                   else self._measure(context))
         if measure:
-            lines.insert(0, (measure, accent))  # measurement line accented, on top
-            # ...and again as a pill at the cursor, so the size reads where the
-            # eyes already are instead of only in the bottom-left panel.
-            hud.draw_cursor_label(self.cursor, measure, accent=accent)
-        hud.draw_hud(region, lines, title="Draw Cut", accent=accent)
+            lines.insert(0, (measure, accent))
+            # ...and at the cursor, where the eyes already are.
+            at = self._mouse_px if self._frozen is not None else self.cursor
+            hud.draw_cursor_label(at, measure, accent=accent)
+        edge = hud.draw_hud(region, lines, title="Draw", accent=accent)
+        hud.draw_shortcut_bar(region, self._chips(), accent=accent, left=edge)
+        if hud.keys_shown():
+            hud.draw_key_list(region, keys.DRAW_KEYS, accent=accent)
 
-        # Premium shortcut bar along the bottom: the pressable toggles/cycles with
-        # their live engaged state (accent key box = ON / current mode).
-        hud.draw_shortcut_bar(region, [
-            ("Tab", self.mode.title()),
-            ("[ ]", "Sides/Arc"),
-            ("A/D", "Array", self.array_count > 1),
-            ("B", "Bevel", self.bevel_cut),
-            ("C", "Cutter Bvl", self.cutter_bevel),
-            ("J", "Live Bool", self.live_bool),
-            ("O", "Project", self.orientation == 'PROJECT'),
-            ("M", "Mirror", bool(self.mirror_axis)),
-            ("V", "Vertex", self.geo),
-            ("N", "Non-Destr", self.nd),
-            ("Enter", "Apply"),
-            ("Esc", "Cancel"),
-        ], accent=accent)
+    def _frozen_screen_loops(self, context):
+        """The finished outline's loops (vent slats, copies and all) on screen."""
+        region, rv3d = context.region, context.region_data
+        out = []
+        for corners, _d in self._corner_sets(self._cut_recipe(context, ())):
+            pts = [raycast.world_to_screen(region, rv3d, c) for c in corners]
+            if all(p is not None for p in pts):
+                out.append([(p[0], p[1]) for p in pts])
+        return out
+
+    def _depth_label(self):
+        if self.typed:
+            return tr("Depth: %s") % self.typed
+        if self.depth <= 1e-6:
+            return tr("Depth: automatic") if self.mode == 'JOIN' \
+                else tr("Depth: all the way through")
+        return tr("Depth: %s") % hud.length(self.depth)
+
+    def _status_line(self):
+        """Operation, shape and plane in words, plus where the plane came from
+        when that needs saying."""
+        plane = tr("Plane: %s") % tr(_PLANE_NAMES[self.plane])
+        if self.plane == 'SURFACE' and self._surface_miss:
+            plane += "  " + tr("(no face here: using the view)")
+        elif self.plane == 'EDGES':
+            plane += "  " + tr("(Ctrl+Click an edge to align to it)")
+        return "  ·  ".join((tr(_MODE_NAMES[self.mode]),
+                             tr(_SHAPE_NAMES[self.shape]), plane,
+                             tr("Live") if self.nd else tr("Permanent")))
+
+    def _active_settings(self):
+        """The in-draw settings that differ from a plain cut."""
+        bits = []
+        if self.typed and self._frozen is None:
+            bits.append(tr("Size: %s") % self.typed)
+        if abs(self.inset) > 1e-9:
+            bits.append(tr("Inset %s") % hud.length(self.inset))
+        if abs(self.rotation) > 1e-9:
+            bits.append(tr("Rotated %.0f°") % math.degrees(self.rotation))
+        if self.array_count > 1:
+            axis = (tr("Radial") if self.array_axis == 'RADIAL'
+                    else self.array_axis)
+            bits.append(tr("Array x%d %s") % (self.array_count, axis))
+        if self.mirror_axis:
+            bits.append(tr("Mirror %s") % self.mirror_axis)
+        if abs(self.plane_spin) > 1e-9:
+            bits.append(tr("Grid rotated %.0f°") % math.degrees(self.plane_spin))
+        for on, text in ((self._forced_main_key is not None, "Main edge set"),
+                         (self.grid_origin is not None, "Grid origin set"),
+                         (self.bevel_cut, "Bevelled edge"),
+                         (self.cutter_bevel, "Bevelled cutter"),
+                         (self.live_bool, "Boolean preview"),
+                         (self.orientation == 'PROJECT', "Perspective cut")):
+            if on:
+                bits.append(tr(text))
+        if self.depth > 1e-6 and self._frozen is None:
+            bits.append(tr("Depth: %s") % hud.length(self.depth))
+        if self.snap:
+            bits.append(tr("Grid %s") % hud.length(self.grid_size))
+        return bits
+
+    def _chips(self):
+        """The few keys that matter in this step; F1 lists the rest."""
+        tail = [("F1", "All Keys", hud.keys_shown()), ("Esc", "Cancel")]
+        if self._stamping:
+            return [("Click", "Place"), (", .", "Rotate"),
+                    ("Ctrl+Wheel", "Size"), ("PgUp/Dn", "Depth")] + tail
+        if self._frozen is not None:
+            return [("Click", "Apply"), ("0-9", "Exact"), ("T", "Through"),
+                    ("R", "Last Depth"), ("Backspace", "Shape")] + tail
+        chips = [("Tab", _MODE_NAMES[self.mode]),
+                 ("Q-I", _SHAPE_NAMES[self.shape]),
+                 ("< >", _PLANE_NAMES[self.plane])]
+        if self.shape == 'POLY':
+            chips.append(("Enter", "Close"))
+        elif self.shape in {'NGON', 'SLOT', 'STAR', 'ARC', 'VENT'}:
+            chips.append(("[ ]", "Sides"))
+        return chips + tail
 
     def _measure(self, context):
         """Return the world-scale size of the shape being drawn, in meters."""
@@ -1067,31 +1353,31 @@ class HARDFLOW_OT_draw(Operator):
         b = uv(self.points[1] if len(self.points) > 1 else self.cursor)
         if a is None or b is None:
             return ""
-        if self.shape == 'BOX':
-            return "Size:  %.3f x %.3f m" % (abs(b[0] - a[0]), abs(b[1] - a[1]))
+        size = tr("Size: %s x %s") % (hud.length(abs(b[0] - a[0])),
+                                      hud.length(abs(b[1] - a[1])))
+        r = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
+        radius = tr("Radius: %s") % hud.length(r)
+        if self.shape in {'BOX', 'SLOT'}:
+            return size
+        if self.shape == 'VENT':
+            return size + "   " + tr("Slats: %d") % self.sides
         if self.shape == 'CIRCLE':
-            r = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
-            return "Radius:  %.3f m   Diameter:  %.3f m" % (r, 2 * r)
+            return radius + "   " + tr("Diameter: %s") % hud.length(2 * r)
         if self.shape == 'NGON':
-            r = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
-            return "Sides:  %d   Radius:  %.3f m" % (self.sides, r)
-        if self.shape == 'SLOT':
-            return "Slot:  %.3f x %.3f m" % (abs(b[0] - a[0]), abs(b[1] - a[1]))
+            return tr("Sides: %d") % self.sides + "   " + radius
         if self.shape == 'STAR':
-            r = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
-            return "Star:  %d points   Radius:  %.3f m" % (self.sides, r)
+            return tr("Points: %d") % self.sides + "   " + radius
         if self.shape == 'ARC':
-            r = ((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2) ** 0.5
-            return "Arc:  %.0f deg   Radius:  %.3f m" % (
-                math.degrees(self.arc_sweep), r)
+            return (tr("Sweep: %.0f°") % math.degrees(self.arc_sweep)
+                    + "   " + radius)
         # POLY: point count + last segment length
+        text = tr("Points: %d") % len(self.points)
         last = uv(self.points[-1])
         cur = uv(self.cursor)
-        seg = ""
         if last is not None and cur is not None:
-            seg = "   last segment %.3f m" % (
+            text += "   " + tr("Segment: %s") % hud.length(
                 ((cur[0] - last[0]) ** 2 + (cur[1] - last[1]) ** 2) ** 0.5)
-        return "Point: %d%s" % (len(self.points), seg)
+        return text
 
     # --- live 3D preview -------------------------------------------------
 
@@ -1105,116 +1391,107 @@ class HARDFLOW_OT_draw(Operator):
             return pts
         return self._shape_screen_points(context)
 
-    _AXIS_VEC = {
-        'X': Vector((1.0, 0.0, 0.0)),
-        'Y': Vector((0.0, 1.0, 0.0)),
-        'Z': Vector((0.0, 0.0, 1.0)),
-    }
-
-    def _processed_corner_sets(self, context, screen_pts):
-        """World corner sets for the drawn shape after the in-draw operations
-        (v1.4): the VENT slat expansion, in-plane rotation + inset, then
-        replicated for Array (linear rail or radial spin) and Mirror. Returns
-        (sets, normal) where sets is a list of (corners, view_dir); or
-        ([], None) when the shape can't be projected onto the plane."""
-        from ..core import offset as offset_mod
+    def _plane_recipe(self, context, screen_pts):
+        """The drawn outline on its plane as a `core.cutshape` recipe, without the
+        live settings; None when it can't be projected (plane edge-on)."""
         region, rv3d = context.region, context.region_data
         origin, right, up, normal = self._plane_basis(context)
-        world = [raycast.ray_to_plane(region, rv3d, p, origin, normal)
-                 for p in screen_pts]
-        if any(c is None for c in world):
-            return [], None
 
-        # Everything in-plane happens in the plane's (u, v) meter space.
-        uv = [raycast.world_to_plane_uv(c, origin, right, up) for c in world]
-        uv_sets = [uv]
-        if self.shape == 'VENT':
-            # Expand the drawn rectangle into the louvre slot rectangles before
-            # rotating, so the slats stay square with the drawn box.
-            slats = grid.vent_slats(uv, self.sides,
-                                    get_prefs(context).draw_vent_ratio)
-            if slats:
-                uv_sets = slats
-        if abs(self.rotation) > 1e-9:
-            pivot = grid.centroid(uv)   # shared pivot keeps the pattern rigid
-            uv_sets = [grid.rotate_2d(s, self.rotation, pivot) for s in uv_sets]
-        if abs(self.inset) > 1e-9:
-            insetted = []
-            for s in uv_sets:
-                off = offset_mod.offset_polygon(s, self.inset)
-                insetted.append(off if off is not None else s)
-            uv_sets = insetted
+        def to_uv(p):
+            c = raycast.ray_to_plane(region, rv3d, p, origin, normal)
+            if c is None:
+                return None
+            return tuple(raycast.world_to_plane_uv(c, origin, right, up))
 
-        # Array: RADIAL spins the copies about the plane / grid origin (set it
-        # with H -- the bolt-circle pivot) in uv space; X/Y/Z stamps them
-        # edge-to-edge along a world axis. Both replicate every uv set, so a
-        # VENT pattern arrays as a whole.
-        if self.array_count > 1 and self.array_axis == 'RADIAL':
-            uv_sets = [spun for s in uv_sets
-                       for spun in grid.radial_sets(s, self.array_count)]
+        outline = [to_uv(p) for p in screen_pts]
+        if any(p is None for p in outline):
+            return None
+        anchors = (None, None)
+        if self.shape != 'POLY' and self.points:
+            b = self.points[1] if len(self.points) > 1 else self.cursor
+            anchors = (to_uv(self.points[0]), to_uv(b))
+        return dict(
+            cutshape.DEFAULTS, shape=self.shape, a=anchors[0], b=anchors[1],
+            sides=self._shape_sides(), sweep=self.arc_sweep, outline=outline,
+            basis=tuple(tuple(v) for v in (origin, right, up, normal)))
 
-        def lift(s):
-            return [raycast.plane_uv_to_world(u, v, origin, right, up)
-                    for u, v in s]
+    def _cut_recipe(self, context, screen_pts):
+        """The outline -- the finished one, else `screen_pts` -- plus every live
+        setting, or None when it can't be projected. All the shape math runs from
+        this dict, and a non-destructive cutter keeps it so the cut stays
+        editable."""
+        recipe = self._frozen or self._plane_recipe(context, screen_pts)
+        if recipe is None:
+            return None
+        apex = self._project_apex(context.region_data)
+        return dict(
+            recipe, rotation=self.rotation, inset=self.inset,
+            vent_ratio=(recipe['vent_ratio'] if self._stamping
+                        else get_prefs(context).draw_vent_ratio),
+            array_count=self.array_count, array_axis=self.array_axis,
+            array_step=self.grid_size, mirror_axis=self.mirror_axis,
+            mirror_origin=tuple(self._home(context)),
+            depth=self._thickness(context, recipe['basis']), side=self._cut_side(),
+            apex=tuple(apex) if apex is not None else None,
+            chamfer=self.cutter_bevel and self.mode != 'JOIN')
 
-        bases = [lift(s) for s in uv_sets]
-        sets = [(b, normal) for b in bases]
-        if self.array_count > 1 and self.array_axis != 'RADIAL':
-            axis = self._AXIS_VEC[self.array_axis]
-            idx = {'X': 0, 'Y': 1, 'Z': 2}[self.array_axis]
-            coords = [c[idx] for b in bases for c in b]
-            step = max(coords) - min(coords)
-            if step < 1e-6:
-                step = self.grid_size
-            sets = [([c + axis * (step * i) for c in b], normal)
-                    for i in range(self.array_count) for b in bases]
+    def _cut_side(self):
+        """Which side of the plane an explicit depth lies on. A picked SURFACE has
+        an inside and an outside: cuts go in, added volume stands out. On the
+        other planes it is the side the mouse went to (a new solid stands on its
+        plane by default). Auto depth pierces both ways, and a PROJECT taper is
+        anchored on the plane, so both stay centred."""
+        if self.depth <= 1e-6 or self.orientation == 'PROJECT':
+            return 0
+        if self.plane == 'SURFACE' and not self._surface_miss:
+            return 1 if self.mode in {'MAKE', 'JOIN'} else -1
+        if self._depth_side == 0 and self.mode == 'JOIN' and self.plane != 'VIEW':
+            return 1
+        return self._depth_side
 
-        # Mirror: reflect every set across the plane through the object origin.
-        if self.mirror_axis:
-            o = context.active_object.matrix_world.translation
-            nrm = self._AXIS_VEC[self.mirror_axis]
-
-            def reflect(p):
-                return p - nrm * (2.0 * (p - o).dot(nrm))
-
-            mirrored = [([reflect(c) for c in corners],
-                         (vd - nrm * (2.0 * vd.dot(nrm))).normalized())
-                        for corners, vd in sets]
-            sets = sets + mirrored
-        return sets, normal
+    @staticmethod
+    def _corner_sets(recipe):
+        """The recipe's world corner loops as [(Vector corners, direction)]."""
+        return [([Vector(c) for c in loop], Vector(d))
+                for loop, d in cutshape.world_sets(recipe)]
 
     def _build_preview_mesh(self, context):
         """Build the real 3D cutter volume (or FACE mesh) for the shape currently
         on screen, in world space. Returns mesh data or None when the shape is not
         yet valid (too few points, edge-on plane, self-intersecting, ...)."""
-        screen_pts = self._preview_screen_points(context)
-        if len(screen_pts) < 3:
-            return None
-        if self.shape == 'POLY' and grid.is_self_intersecting(screen_pts):
-            return None
+        screen_pts = ()
+        if self._frozen is None:
+            screen_pts = self._preview_screen_points(context)
+            if len(screen_pts) < 3:
+                return None
+            if self.shape == 'POLY' and grid.is_self_intersecting(screen_pts):
+                return None
         if self.mode == 'KNIFE':
             return None  # scoring only -> the 2D outline is the whole preview
-        sets, _normal = self._processed_corner_sets(context, screen_pts)
-        if not sets:
+        recipe = self._cut_recipe(context, screen_pts)
+        if recipe is None:
             return None
         if self.mode == 'FACE':
-            return geometry.build_faces(sets, name="hf_preview")
-        return geometry.build_prisms(sets, self._thickness(context),
-                                     name="hf_preview",
-                                     apex=self._project_apex(context.region_data))
+            return geometry.build_faces(self._corner_sets(recipe),
+                                        name="hf_preview")
+        # The chamfer is left out of the cage: it would bevel on every move.
+        return geometry.build_cutter(dict(recipe, chamfer=False),
+                                     name="hf_preview")
 
     # Fallback cutter depth when there is no target to measure (the active
     # object vanished mid-draw): a metre pierces anything at hand-drawn scale.
     _FALLBACK_THICKNESS = 1.0
 
-    def _thickness(self, context):
+    def _thickness(self, context, basis):
         """Cutter depth: the explicit live thickness (PgUp/PgDn) when set, else a
         depth large enough to pierce all targets."""
         if self.depth > 1e-6:
             return self.depth
-        depths = [geometry.estimate_thickness(t)
-                  for t in self._targets(context)]
-        return max(depths) if depths else self._FALLBACK_THICKNESS
+        origin, _right, _up, normal = basis
+        t = geometry.pierce_thickness(self._targets(context), origin, normal,
+                                      self._FALLBACK_THICKNESS)
+        # Along slanted camera rays the same thickness reaches less deep.
+        return t * 1.5 if self.orientation == 'PROJECT' else t
 
     def _project_apex(self, rv3d):
         """World-space camera position for PROJECT orientation, else None. Each
@@ -1244,7 +1521,9 @@ class HARDFLOW_OT_draw(Operator):
             else (round(origin.x, 4), round(origin.y, 4), round(origin.z, 4)),
             (round(self.cursor[0], 1), round(self.cursor[1], 1)),
             tuple((round(p[0], 1), round(p[1], 1)) for p in self.points),
-            self.live_bool,
+            self.live_bool, self._depth_side,
+            None if self._frozen is None
+            else (self._frozen['basis'], tuple(self._frozen['outline'])),
         )
 
     def _update_preview(self, context):
@@ -1394,26 +1673,31 @@ class HARDFLOW_OT_draw(Operator):
     def _build_and_apply(self, context):
         prefs = get_prefs(context)
 
-        # POLY: on commit only the clicked points; do not include the hovering
-        # cursor.
-        if self.shape == 'POLY':
-            screen_pts = list(self.points)
-        else:
-            screen_pts = self._shape_screen_points(context)
-        if len(screen_pts) < 3:
-            return
+        screen_pts = ()
+        if self._frozen is None:
+            # POLY: on commit only the clicked points; do not include the
+            # hovering cursor.
+            if self.shape == 'POLY':
+                screen_pts = list(self.points)
+            else:
+                screen_pts = self._shape_screen_points(context)
+            if len(screen_pts) < 3:
+                return
+            # A self-intersecting polygon produces a broken cutter.
+            if self.shape == 'POLY' and grid.is_self_intersecting(screen_pts):
+                self.report({'WARNING'},
+                            "Polygon self-intersects; cut cancelled")
+                return
 
-        # A self-intersecting polygon produces a broken cutter -> warn and cancel.
-        if self.shape == 'POLY' and grid.is_self_intersecting(screen_pts):
-            self.report({'WARNING'},
-                        "Polygon self-intersects; cut cancelled")
-            return
-
-        sets, normal = self._processed_corner_sets(context, screen_pts)
-        if not sets:
+        recipe = self._cut_recipe(context, screen_pts)
+        if recipe is None:
             self.report({'WARNING'}, "Plane edge-on; shape could not be projected")
             return
-        self._remember()             # for the G stamp/repeat key
+        sets = self._corner_sets(recipe)
+        if not self._stamping:
+            self._remember()         # for the G stamp/repeat key
+        if self.depth > 1e-6:
+            HARDFLOW_OT_draw._LAST_DEPTH = self.depth
 
         # Edit Mode: write the shape straight into the active edit-mesh -- faces
         # for MAKE/FACE, knife scores for CUT/SLICE/KNIFE -- no cutter object.
@@ -1434,7 +1718,7 @@ class HARDFLOW_OT_draw(Operator):
         # JOIN: add the drawn volume as its own solid object, no boolean (parity
         # with Blender's Polyline Trim "Join" mode).
         if self.mode == 'JOIN':
-            self._build_solid(context, sets)
+            self._build_solid(context, recipe)
             return
 
         targets = self._targets(context)
@@ -1443,22 +1727,17 @@ class HARDFLOW_OT_draw(Operator):
             # deleted): say so instead of building a cutter nothing can cut.
             self.report({'WARNING'}, "No mesh target to cut -- select one")
             return
-        # Array/Mirror copies are baked into one cutter mesh; depth = live
-        # thickness when set, else big enough to pierce all targets. apex tapers
-        # the cutter with perspective in PROJECT orientation (None = Fixed).
-        cutter_mesh = geometry.build_prisms(
-            sets, self._thickness(context),
-            apex=self._project_apex(context.region_data))
+        # Array/Mirror copies are baked into one cutter mesh.
+        cutter_mesh = geometry.build_cutter(recipe)
         if cutter_mesh is None:
             self.report({'WARNING'}, "Invalid shape")
             return
-        if self.cutter_bevel:
-            self._chamfer_cutter(cutter_mesh)
         cutter = bpy.data.objects.new("hf_cutter", cutter_mesh)
         context.collection.objects.link(cutter)
 
         solver = prefs.default_solver if self.solver == 'DEFAULT' else self.solver
         if self.nd:
+            cut_params.attach(cutter, recipe)   # keeps the cut editable
             self._apply_nondestructive(context, targets, cutter, solver)
         else:
             self._apply_destructive(context, targets, cutter, solver)
@@ -1472,11 +1751,7 @@ class HARDFLOW_OT_draw(Operator):
 
     def _trim_collection(self, context):
         """Get/create the collection that gathers the auto cut-boundary trims."""
-        coll = bpy.data.collections.get("Hardflow Trim")
-        if coll is None:
-            coll = bpy.data.collections.new("Hardflow Trim")
-            context.scene.collection.children.link(coll)
-        return coll
+        return ensure_collection(context, "Hardflow Trim")
 
     def _auto_trim(self, context, sets, targets):
         """Route a pipe / panel line along the drawn cut boundary (draped onto the
@@ -1486,7 +1761,6 @@ class HARDFLOW_OT_draw(Operator):
         the cut. Non-destructive: separate curve objects in a 'Hardflow Trim'
         collection, parented to the target. Wrapped so a failure never aborts the
         cut that already succeeded."""
-        from ..core import snapping, transform
         prefs = get_prefs(context)
         mode = prefs.auto_trim_after_cut
         if mode == 'OFF' or not sets or not targets:
@@ -1527,7 +1801,7 @@ class HARDFLOW_OT_draw(Operator):
 
     _STAMP_KEYS = ('shape', 'mode', 'sides', 'plane', 'inset', 'rotation',
                    'array_count', 'array_axis', 'mirror_axis', 'bevel_cut',
-                   'orientation')
+                   'orientation', 'depth', '_depth_side')
 
     def _remember(self):
         """Snapshot the just-committed shape (clicked points + all parameters) so
@@ -1579,7 +1853,7 @@ class HARDFLOW_OT_draw(Operator):
         Always a list of real meshes: the active object can be None (or a
         non-mesh) when the selection changes mid-draw, and every caller used to
         have to filter that out -- _sync_live_boolean did, _thickness did not,
-        so estimate_thickness(None) raised inside the preview."""
+        so measuring it raised inside the preview."""
         if (get_prefs(context).multi_object
                 and self.mode in {'CUT', 'MAKE', 'INTERSECT'}):
             sel = [o for o in context.selected_objects if o.type == 'MESH']
@@ -1604,13 +1878,11 @@ class HARDFLOW_OT_draw(Operator):
         obj.select_set(True)
         context.view_layer.objects.active = obj
 
-    def _build_solid(self, context, sets):
+    def _build_solid(self, context, recipe):
         """JOIN: create a separate solid object from the drawn shape(s) -- the
         extruded prism volume, added to the scene without any boolean. The
         Polyline Trim "Join" mode: block out new geometry next to the model."""
-        mesh = geometry.build_prisms(
-            sets, self._thickness(context),
-            apex=self._project_apex(context.region_data))
+        mesh = geometry.build_cutter(recipe)
         if mesh is None:
             self.report({'WARNING'}, "Invalid shape")
             return
@@ -1719,7 +1991,6 @@ class HARDFLOW_OT_draw(Operator):
         chamfer width scales to each target's size so it stays subtle on large
         objects and visible on small ones."""
         from math import radians
-        from ..core import transform
         for t in targets:
             if "HF_CutBevel" in t.modifiers:
                 continue
@@ -1731,21 +2002,6 @@ class HARDFLOW_OT_draw(Operator):
             bev.angle_limit = radians(30.0)
             bev.harden_normals = True
             bev.use_clamp_overlap = True
-
-    def _chamfer_cutter(self, mesh):
-        """Bevel every edge of the cutter mesh so the cut leaves chamfered walls
-        (C toggle). The width scales to the cutter's own size, capped so a thin
-        cutter doesn't collapse (geometry.bevel_cutter clamps overlap too)."""
-        from ..core import transform
-        co = [v.co for v in mesh.vertices]
-        if not co:
-            return
-        size = max((max(c[i] for c in co) - min(c[i] for c in co))
-                   for i in range(3))
-        width = transform.adaptive_dimension(
-            size, fraction=0.06, min_value=0.0005,
-            max_value=max(0.001, size * 0.3))
-        geometry.bevel_cutter(mesh, width)
 
     def _build_and_apply_edit(self, context, sets):
         """Edit Mode commit: project the drawn shape(s) into the active mesh.
@@ -1892,6 +2148,7 @@ class HARDFLOW_OT_draw(Operator):
             boolean.add_boolean(other, cutter_other, 'INTERSECT', solver)
             boolean.stash_cutter(context, cutter, target)
             boolean.stash_cutter(context, cutter_other, other)
+            cut_params.pair(cutter, cutter_other)   # edit one, both follow
             affected = [target, other]
         else:  # CUT / MAKE / INTERSECT
             for t in targets:
@@ -1916,7 +2173,8 @@ class HARDFLOW_OT_draw(Operator):
 
     def _cleanup(self, context):
         try:
-            self._store_session(self)     # carry the live settings to the next draw
+            if not self._stamping:   # a preset's values are its own
+                self._store_session(self)   # carry the live settings over
         except Exception:  # noqa: BLE001 -- teardown must never raise
             pass
         self._clear_live_boolean(context)  # strip any temp preview mods first
