@@ -438,6 +438,22 @@ Note: `bpy` does not run outside Blender; unit tests run inside Blender's Python
 or headless via `blender --background --python test.py`. Most `core/` modules can
 be tested with bpy mocked out (a deliberate design choice).
 
+## Releasing
+
+A release is a tag plus a store update, and the store half is the one that gets
+forgotten:
+
+1. Bump `version` in `blender_manifest.toml`, write the `CHANGELOG.md` section,
+   commit, then tag `v<ver>` and push the tag — `.github/workflows/release.yml`
+   builds the zip and publishes the GitHub Release.
+2. **Update `docs/extensions-listing.md` and extensions.blender.org in the same
+   pass.** §1 of that file is the release-notes box, §2 is the listing
+   description, and the platform is the only place that text lives — it drifted
+   two releases behind in silence once already (the 1.21 copy was still up when
+   1.23 shipped). That file also carries the upload steps, the auto-approval
+   rule and the platform's 2-hour re-upload lockout.
+3. Update this file's "What the project is" and `ROADMAP.md`.
+
 ## Conventions
 
 - Class names: `HARDFLOW_OT_*` (operator), `HARDFLOW_MT_*` (menu),
