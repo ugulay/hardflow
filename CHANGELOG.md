@@ -5,6 +5,18 @@ logic: minor versions add features, patch versions fix bugs.
 
 ## [Unreleased]
 
+## [1.24.1] — 2026-12-27
+
+A fix for the cable's gravity mode. Tests: 210/210 pure, 218/218 headless in
+Blender 5.3.1.
+
+### Fixed
+- **Cable gravity**: the cable bends around the edges of what it rests on. It used
+  to cut through them, because only its points collided and not the spans between.
+  A cable with few segments no longer sinks through a narrow obstacle, and one lying
+  over a box keeps its slack on both sides.
+- Pipes and cables rest correctly on objects with a non-uniform scale.
+
 ## [1.24.0] — 2026-12-26
 
 Drawing a cut now explains itself: the mouse sets the depth, the result stays

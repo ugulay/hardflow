@@ -55,20 +55,35 @@ def surface_collider(context, lift, ignore=()):
     hovering closer to -- the nearest visible surface than `lift` is moved onto
     that surface + lift, so the settled rope drapes over obstacles and rests on
     geometry instead of passing through. Module-level so the headless suite
-    exercises the exact production collider."""
+    exercises the exact production collider. Build a new one per settle: it
+    holds the scene as it is now."""
+    nearest = snapping.surface_query(context, 'VISIBLE', ignore)
+
     def collide(p):
-        near = snapping.nearest_surface_point(context, p, 'VISIBLE',
-                                              ignore)
+        near = nearest(p)
         if near is None:
             return None
         loc, nrm = near
-        side = (Vector(p) - loc).dot(nrm)   # signed height over the surface
-        if side < lift:
-            out = loc + nrm * lift
-            return (out[0], out[1], out[2])
-        return None
+        away = Vector(p) - loc
+        dist = away.length
+        # Next to an edge the normal is only ONE of its faces', so outside the
+        # mesh the distance and direction from the surface decide; the normal
+        # tells inside from outside. Straight above an edge the side face's
+        # normal is at a right angle, hence the wide margin.
+        inside = away.dot(nrm) < -0.1 * dist
+        if not inside and dist >= lift:
+            return None
+        out = loc + (nrm if inside or dist < 1e-9 else away / dist) * lift
+        return (out[0], out[1], out[2])
 
     return collide
+
+
+def settle_cable(chain, pinned, slack, lift, collide):
+    """The gravity settle at the tube's scale: spans touching the scene are
+    refined to a third of the lift, so the tube bends around corners."""
+    return physics.settle_chain(chain, pinned=pinned, slack=slack,
+                                collide=collide, contact=lift * 0.35)
 
 
 class _CurveDraw:
@@ -655,9 +670,8 @@ class HARDFLOW_OT_cable(_CurveDraw, Operator):
             # Particles: every span sub-divided straight, anchors pinned.
             chain = transform.cable_chain(pts, segments=self._segments, sag=0.0)
             pinned = range(0, len(chain), self._segments)
-            settled = physics.settle_chain(
-                chain, pinned=pinned, slack=self._slack,
-                collide=self._surface_collider(context))
+            settled = settle_cable(chain, pinned, self._slack, self._lift(),
+                                   self._surface_collider(context))
             return [Vector(p) for p in settled]
         return transform.cable_chain(
             pts, segments=self._segments, sag=self._sag, axis=2)

@@ -1724,6 +1724,36 @@ def test_settle_chain_collider_rests_on_floor():
     assert free[4][2] < floor
 
 
+def test_settle_chain_contact_wraps_corners():
+    # a tall post under the middle of the span: x 1.7..2.3, top at -0.4
+    lift = 0.05
+
+    def gap(p):
+        """(distance outside the post, push-out direction x, z)."""
+        dx, dz = abs(p[0] - 2.0) - 0.3, p[2] + 0.4
+        side = 1.0 if p[0] >= 2.0 else -1.0
+        if dx <= 0.0 and dz <= 0.0:
+            return (dx, side, 0.0) if dx > dz else (dz, 0.0, 1.0)
+        ox, oz = max(dx, 0.0), max(dz, 0.0)
+        d = math.hypot(ox, oz)
+        return d, side * ox / d, oz / d
+
+    def collide(p):
+        d, nx, nz = gap(p)
+        if d >= lift:
+            return None
+        return (p[0] + nx * (lift - d), p[1], p[2] + nz * (lift - d))
+
+    out = physics.settle_chain(_chain9(), pinned=(0, 8), slack=1.2,
+                               collide=collide, contact=lift * 0.35)
+    assert out[0] == (0.0, 0.0, 0.0) and out[-1] == (4.0, 0.0, 0.0)
+    assert len(out) > 9                              # refined at the corners
+    for a, b in zip(out[:-1], out[1:]):
+        for i in range(21):
+            p = [a[k] + (b[k] - a[k]) * i / 20 for k in range(3)]
+            assert gap(p)[0] > lift * 0.85, p        # the spans clear it too
+
+
 def test_settle_chain_deterministic_and_guards():
     a = physics.settle_chain(_chain9(), pinned=(0, 8))
     b = physics.settle_chain(_chain9(), pinned=(0, 8))

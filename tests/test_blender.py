@@ -560,6 +560,38 @@ def test_cable_settle_rests_on_scene_cube():
     assert min(p[2] for p in free) < 0.0
 
 
+def test_cable_settle_wraps_cube_edges():
+    """No part of the settled rope -- the spans between its points included --
+    cuts the obstacle's edges."""
+    _reset()
+    from hardflow.core import transform
+    from hardflow.operators import pipe as pipe_ops
+    _add_cube("Obstacle", size=1.0)                    # spans +/- 0.5
+    chain = transform.cable_chain([(-2.0, 0.0, 0.8), (2.0, 0.0, 0.8)],
+                                  segments=12, sag=0.0)
+    lift = 0.05
+    settled = pipe_ops.settle_cable(
+        chain, (0, len(chain) - 1), 1.3, lift,
+        pipe_ops.surface_collider(bpy.context, lift))
+    assert settled[0] == (-2.0, 0.0, 0.8) and settled[-1] == (2.0, 0.0, 0.8)
+    for a, b in zip(settled[:-1], settled[1:]):
+        for i in range(21):
+            p = [a[k] + (b[k] - a[k]) * i / 20 for k in range(3)]
+            gap = math.sqrt(sum(max(0.0, abs(c) - 0.5) ** 2 for c in p))
+            assert gap > lift * 0.85, "rope cuts the cube at %r" % (p,)
+
+
+def test_surface_collider_leaves_points_beside_an_edge():
+    """A point level with the top face but well beside the cube is not pulled
+    onto its edge."""
+    _reset()
+    from hardflow.operators import pipe as pipe_ops
+    _add_cube("Obstacle", size=1.0)
+    collide = pipe_ops.surface_collider(bpy.context, 0.05)
+    for z in (0.49, 0.5, 0.51):
+        assert collide((0.9, 0.0, z)) is None
+
+
 def test_apply_cutters_operator():
     _reset()
     hardflow.register()

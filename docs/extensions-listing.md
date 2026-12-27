@@ -7,8 +7,9 @@ shipped. The platform is the only place this text lives, so update this file
 and the listing in the same pass whenever a release adds something worth
 naming.
 
-**Text below: 1.24.0, prepared 2026-12-26 and not uploaded yet.** The page still shows
-1.23.0 (synced 2026-11-30). Change this line once 1.24.0 is up.
+**Text below: 1.24.1, prepared 2026-12-27 and not uploaded yet.** The page still shows
+1.23.0 (synced 2026-11-30); 1.24.0 was only released on GitHub, so the notes below
+cover both. Change this line once 1.24.1 is up.
 
 Images are generated; regenerate them any time with:
 
@@ -43,7 +44,7 @@ Outputs land in `promo/out/`.
 ## 1. Release notes (the "Release notes" box, Markdown)
 
 Only the version being uploaded goes in this box; the full history lives in
-`CHANGELOG.md`. For **1.24.0**:
+`CHANGELOG.md`. For **1.24.1** (with 1.24.0, which the platform never got):
 
 ```markdown
 **Cuts you can see, set and change.**
@@ -74,6 +75,8 @@ polygon on Knife, and Tab goes on to the other operations.
 
 **Fixed**
 
+- A cable hung with gravity bends around the edges it rests on instead of cutting
+  through them.
 - Push/Pull and Offset in Edit Mode could undo the work done since entering it.
 - A boolean that erases the model or changes nothing now rolls back and says so.
 - Cutting one linked duplicate no longer changes the others.
@@ -86,7 +89,7 @@ polygon on Knife, and Tab goes on to the other operations.
 
 ## 2. Listing description (the main "Description" field, Markdown)
 
-For **1.24.0**; paste it into the Description field:
+For **1.24.1**; paste it into the Description field:
 
 ```markdown
 Hardflow is one free GPLv3 extension for Blender 4.2+ covering the whole
@@ -194,8 +197,8 @@ The sidebar is three workflow tabs: **Hardflow** to model, **HF Detail** to
 dress, **HF Output** to finish. **F1** lists every key of the tool you are in, and
 the interface is available in English and Turkish.
 
-The pure-logic core is unit-tested (209/209, no Blender needed), every bpy path
-is verified headless (216 tests, a real Cycles cage bake among them) in Blender
+The pure-logic core is unit-tested (210/210, no Blender needed), every bpy path
+is verified headless (218 tests, a real Cycles cage bake among them) in Blender
 5.3.1; the minimum is 4.2 LTS, and the modal tools' interactive feel goes
 through a manual checklist — so bug reports are very welcome.
 

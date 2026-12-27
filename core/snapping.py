@@ -185,6 +185,55 @@ def grid_snap_3d(point, size, enabled):
 
 # --- surface drape (pipe routing) ---------------------------------------
 
+def surface_query(context, target='VISIBLE', ignore=()):
+    """nearest_surface_point as a reusable closure: the candidate meshes and
+    their matrices are gathered once, for callers that ask many times in a row.
+    Only valid until the scene changes, so never keep it across events."""
+    depsgraph = context.evaluated_depsgraph_get()
+    meshes = []
+    for obj in _mesh_objects(context, target):
+        if obj in ignore:
+            continue
+        eval_obj = obj.evaluated_get(depsgraph)
+        mw = eval_obj.matrix_world.copy()
+        inv = mw.inverted_safe()
+        # Normals need the inverse transpose, or a non-uniform scale tilts them.
+        box = [mw @ Vector(c) for c in eval_obj.bound_box]
+        lo = [min(c[k] for c in box) for k in range(3)]
+        hi = [max(c[k] for c in box) for k in range(3)]
+        meshes.append((eval_obj, mw, inv, inv.to_3x3().transposed(), lo, hi))
+
+    def box_gap2(co, lo, hi):
+        gap = 0.0
+        for k in range(3):
+            d = lo[k] - co[k] if co[k] < lo[k] else co[k] - hi[k]
+            if d > 0.0:
+                gap += d * d
+        return gap
+
+    def query(world_co):
+        co = Vector(world_co)
+        best = None
+        # Nearest box first; a mesh is never nearer than its box, so the search
+        # ends at the first box beyond the best hit.
+        near = sorted(((box_gap2(co, m[4], m[5]), i)
+                       for i, m in enumerate(meshes)))
+        for gap, i in near:
+            if best is not None and gap > best[0]:
+                break
+            eval_obj, mw, inv, nmat = meshes[i][:4]
+            ok, loc, nrm, _idx = eval_obj.closest_point_on_mesh(inv @ co)
+            if not ok:
+                continue
+            wloc = mw @ loc
+            d = (wloc - co).length_squared
+            if best is None or d < best[0]:
+                best = (d, wloc, (nmat @ nrm).normalized())
+        return None if best is None else (best[1], best[2])
+
+    return query
+
+
 def nearest_surface_point(context, world_co, target='VISIBLE', ignore=()):
     """Closest point on the candidate meshes to `world_co`, as (location,
     normal) in world space (the surface evaluated with modifiers), or None when
@@ -192,25 +241,7 @@ def nearest_surface_point(context, world_co, target='VISIBLE', ignore=()):
     -- it needs no ray direction and always finds the nearest surface, which is
     what lets a draped pipe wrap around an edge it crosses in mid-air. `ignore`
     skips objects -- a tool's own live preview must never attract itself."""
-    depsgraph = context.evaluated_depsgraph_get()
-    best = None
-    for obj in _mesh_objects(context, target):
-        if obj in ignore:
-            continue
-        eval_obj = obj.evaluated_get(depsgraph)
-        mw = eval_obj.matrix_world
-        local = mw.inverted_safe() @ Vector(world_co)
-        ok, loc, nrm, _idx = eval_obj.closest_point_on_mesh(local)
-        if not ok:
-            continue
-        wloc = mw @ loc
-        d = (wloc - Vector(world_co)).length_squared
-        if best is None or d < best[0]:
-            wnrm = (mw.to_3x3() @ nrm).normalized()
-            best = (d, wloc, wnrm)
-    if best is None:
-        return None
-    return best[1], best[2]
+    return surface_query(context, target, ignore)(world_co)
 
 
 def drape_path(context, points, segments=8, lift=0.0, target='VISIBLE',

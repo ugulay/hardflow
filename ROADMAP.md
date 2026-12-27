@@ -927,6 +927,9 @@ bake-quality items that no assertion can judge are in
 
 Verified: pure 209/209, headless 216/216 in Blender 5.3.1.
 
+**1.24.1**: the gravity cable wraps around edges instead of cutting through them
+(`physics.settle_chain(contact=)`). Verified: pure 210/210, headless 218/218.
+
 ## Feature gap pass (pre-publish)
 A feature audit of common hard-surface workflows. Closed in this pass:
 - [x] **Numeric exact-size entry** in the draw tool — type a dimension to lock
