@@ -7,9 +7,8 @@ shipped. The platform is the only place this text lives, so update this file
 and the listing in the same pass whenever a release adds something worth
 naming.
 
-**Text below: 1.24.1, prepared 2026-12-27 and not uploaded yet.** The page still shows
-1.23.0 (synced 2026-11-30); 1.24.0 was only released on GitHub, so the notes below
-cover both. Change this line once 1.24.1 is up.
+**Text below: 1.24.1, synced 2026-12-27.** 1.24.0 was only released on GitHub, so the
+1.24.1 notes cover both.
 
 Images are generated; regenerate them any time with:
 
